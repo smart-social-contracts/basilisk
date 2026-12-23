@@ -16,8 +16,8 @@ crate-type = ["cdylib"]
 default = []
 # Links Cedar in and exposes the _basilisk_cedar module. Off by default because
 # it costs ~899 KB gzipped, which canisters that do not authorize should not pay.
-# The template is published as two artifacts, plain and Cedar, selected in
-# dfx.json.
+# The template is published as two artifacts, plain and Cedar; a canister
+# selects the Cedar one with BASILISK_TEMPLATE_WASM at build time.
 #
 # The validator is included rather than evaluation alone: policies arrive at
 # runtime from third parties, so the canister cannot rely on a publisher's CI
