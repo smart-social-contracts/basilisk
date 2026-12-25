@@ -44,7 +44,7 @@ class TestGeneratePostUpgradeWrapperNoUserFunction:
 
     def test_catches_import_error(self):
         result = _generate_post_upgrade_wrapper(None)
-        assert "except ImportError:" in result
+        assert "except (ImportError, AttributeError):" in result
         assert "pass" in result
 
     def test_traps_on_other_exception(self):
