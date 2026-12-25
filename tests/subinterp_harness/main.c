@@ -438,7 +438,7 @@ int main(void) {
         "    sb.call_in_subinterpreter(hd, 'nope')\n"
         "    raise AssertionError('unknown function did not raise')\n"
         "except RuntimeError as e:\n"
-        "    assert 'no callable' in str(e), e\n"
+        "    assert 'no function' in str(e), e\n"
         "# oversized int -> rejected at the boundary, text only\n"
         "try:\n"
         "    sb.call_in_subinterpreter(hd, 'bump', {'by': 2**100})\n"
@@ -525,6 +525,41 @@ int main(void) {
         "    assert 'nesting depth' in str(e), e\n"
         "sb.close_subinterpreter(hd)\n"
     ) == 0, "plain data: nesting past the depth limit is refused");
+
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        /* Only plain Python functions are entry points. */
+        "src = '''\n"
+        "bound = [3, 1, 2].sort\n"
+        "builtin = len\n"
+        "class Klass:\n"
+        "    pass\n"
+        "class Callable:\n"
+        "    def __call__(self):\n"
+        "        return 1\n"
+        "instance = Callable()\n"
+        "def leaves():\n"
+        "    del globals()['leaves']\n"
+        "    return 'done'\n"
+        "'''\n"
+        "h = sb.sha256(src)\n"
+        "sb.approve_hash(h)\n"
+        "hd = sb.spawn_subinterpreter(src, h)\n"
+        "for name in ('bound', 'builtin', 'Klass', 'instance'):\n"
+        "    try:\n"
+        "        sb.call_in_subinterpreter(hd, name)\n"
+        "        raise AssertionError(name + ' was called as an entry point')\n"
+        "    except RuntimeError as e:\n"
+        "        assert 'no function named' in str(e), e\n"
+        /* A function that removes its own name still runs to the end. */
+        "assert sb.call_in_subinterpreter(hd, 'leaves') == 'done'\n"
+        "try:\n"
+        "    sb.call_in_subinterpreter(hd, 'leaves')\n"
+        "    raise AssertionError('a removed name was still called')\n"
+        "except RuntimeError as e:\n"
+        "    assert 'no function named' in str(e), e\n"
+        "sb.close_subinterpreter(hd)\n"
+    ) == 0, "entry point: only plain functions, held for the whole call");
 
     /* --- Phase 4: instruction metering --- */
     CHECK(run(

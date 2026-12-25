@@ -284,7 +284,7 @@ def compute(base=0, factors=None):
             results.append("FAIL missing function did not raise")
         except RuntimeError as e:
             results.append("PASS missing function -> text-only RuntimeError"
-                           if "no callable" in str(e)
+                           if "no function" in str(e)
                            else f"FAIL wrong error: {e}")
     finally:
         sb.close_subinterpreter(handle)
@@ -827,6 +827,14 @@ def test_sandbox_hardening() -> Vec[str]:
         _refused(results, "a list subclass does not cross the boundary",
                  lambda: sb.call_in_subinterpreter(hd, "get"),
                  "type L cannot cross")
+    finally:
+        sb.close_subinterpreter(hd)
+
+    hd = _spawn_with("bound = [3, 1, 2].sort\n")
+    try:
+        _refused(results, "a bound method is not an entry point",
+                 lambda: sb.call_in_subinterpreter(hd, "bound"),
+                 "no function named")
     finally:
         sb.close_subinterpreter(hd)
 

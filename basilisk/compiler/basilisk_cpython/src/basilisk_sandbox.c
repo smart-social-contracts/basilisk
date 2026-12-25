@@ -740,8 +740,12 @@ static PyObject *sandbox_rpc(PyObject *self, PyObject *args,
             failed = 1;
         }
         else {
-            result = PyObject_CallFunction(h->rpc_handler, "ssO",
+            /* The call holds its own reference to the handler, as every
+             * caller of a callable must. */
+            PyObject *handler = Py_NewRef(h->rpc_handler);
+            result = PyObject_CallFunction(handler, "ssO",
                                            h->context_id, action, kw_main);
+            Py_DECREF(handler);
             Py_DECREF(kw_main);
             if (result == NULL) {
                 /* TEXT ONLY: stringify + destroy the host exception while
@@ -1112,10 +1116,18 @@ static PyObject *sandbox_call(PyObject *self, PyObject *args) {
     int failed = 0;
     pd_buf resp = {0};
     {
-        PyObject *func = PyDict_GetItemString(h->globals, func_name);
-        if (func == NULL || !PyCallable_Check(func)) {
+        /* The entry point is held by a strong reference for the whole call:
+         * sandboxed code that runs in the call can remove the name from its
+         * globals. Only plain Python functions are entry points, so no C
+         * callable that relies on its caller to keep its owner alive is
+         * ever called from here. */
+        PyObject *func = NULL;
+        if (PyDict_GetItemStringRef(h->globals, func_name, &func) < 0) {
+            PyErr_Clear();
+        }
+        if (func == NULL || !PyFunction_Check(func)) {
             snprintf(errtext, sizeof(errtext),
-                     "sandbox has no callable named '%.100s'", func_name);
+                     "sandbox has no function named '%.100s'", func_name);
             failed = 1;
         }
         else {
@@ -1138,6 +1150,7 @@ static PyObject *sandbox_call(PyObject *self, PyObject *args) {
                 Py_DECREF(result);
             }
         }
+        Py_XDECREF(func); /* the sandbox's object: released while active */
     }
 
     /* --- Back to main --- */
