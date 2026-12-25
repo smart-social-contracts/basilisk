@@ -111,11 +111,12 @@ fn post_upgrade() {
         LIFECYCLE = Some(lifecycle);
     }
 
+    // Restore memfs files from stable memory file store, so that the
+    // user's hook finds them, and what it writes is not overwritten.
+    call_python_function("_basilisk_load_files");
+
     // Call user-defined @post_upgrade function if present
     call_lifecycle_hook("post_upgrade");
-
-    // Restore memfs files from stable memory file store
-    call_python_function("_basilisk_load_files");
 
     build_type_lookups();
 }

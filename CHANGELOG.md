@@ -60,3 +60,6 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
 - A `post_upgrade` hook that takes arguments receives them. Since v0.13.0 the build wraps the hook in a function that
   took none, so upgrading such a canister trapped with "takes 0 positional arguments" (through v0.17.0). A hook
   without arguments, as in all of our canisters, was not affected.
+- In `post_upgrade`, the files a canister keeps in stable memory are restored before the user's hook runs. The hook ran
+  first and found them missing (`os.listdir("/")` empty, a file written before the upgrade not there), although the
+  same code works on a laptop.

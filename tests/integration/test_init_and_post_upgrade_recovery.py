@@ -43,8 +43,7 @@ def test_init_succeeded(canister):
     assert result == "init_"
 
 
-@pytest.mark.xfail(reason="PocketIC may not call post_upgrade hook on canister upgrade", strict=False)
-def test_post_upgrade_succeeds(canister):
+def _upgrade():
     if _USE_PREBUILT:
         result = subprocess.run(
             ["icp", "canister", "install", CANISTER_NAME, "--wasm", _wasm_path(),
@@ -57,5 +56,19 @@ def test_post_upgrade_succeeds(canister):
             ["icp", "deploy", CANISTER_NAME, "--args", "(false)"],
             cwd=EXAMPLE_DIR, capture_output=True, text=True, timeout=1800,
         )
+
+
+@pytest.mark.xfail(reason="PocketIC may not call post_upgrade hook on canister upgrade", strict=False)
+def test_post_upgrade_succeeds(canister):
+    _upgrade()
     result = parse_candid_text(call_canister(canister, "get_message", example_dir=EXAMPLE_DIR))
     assert result == "post_upgrade_"
+
+
+def test_post_upgrade_sees_the_files_and_keeps_what_it_writes(canister):
+    call_canister(canister, "write_files", example_dir=EXAMPLE_DIR, update=True)
+    _upgrade()
+    seen = parse_candid_text(call_canister(canister, "get_kept_file_seen_by_post_upgrade", example_dir=EXAMPLE_DIR))
+    assert seen == "written before the upgrade"
+    rewritten = parse_candid_text(call_canister(canister, "read_file", '("/rewritten.txt")', example_dir=EXAMPLE_DIR))
+    assert rewritten == "written by post_upgrade"
