@@ -40,6 +40,9 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
   realm's 729 type definitions.
 - A file that cannot be restored from stable memory after an upgrade is reported in the canister log, with its name
   and the reason; it was skipped without a word.
+- A timer releases its callback, and whatever the callback holds, once it has run or when it is cleared; an interval
+  keeps its own until it is cleared. Every callback used to stay in `__main__` as `_timer_cb_N` for the life of the
+  canister, so each `ic.set_timer` kept its closure in memory for good.
 
 ### Fixed
 

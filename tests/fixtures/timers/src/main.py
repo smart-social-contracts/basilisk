@@ -132,3 +132,47 @@ def repeat_cross_canister_timer_callback() -> Async[void]:
         status["repeat_cross_canister"] += ok
 
     match(result, {"Ok": handle_ok, "Err": lambda err: ic.print(err)})
+
+
+# A timer releases its callback once it has run or is cleared; an interval
+# keeps its own. Each token sets its flag when nothing holds it any more.
+released = {"one_shot": False, "cleared": False, "interval": False}
+interval_runs = {"count": 0}
+
+
+class _Token:
+    def __init__(self, name: str):
+        self.name = name
+
+    def __del__(self):
+        released[self.name] = True
+
+
+def _held_by_callback(name: str):
+    token = _Token(name)
+
+    def callback():
+        if token.name == "interval":
+            interval_runs["count"] += 1
+
+    return callback
+
+
+@update
+def set_one_shot_timer() -> TimerId:
+    return ic.set_timer(0, _held_by_callback("one_shot"))
+
+
+@update
+def set_and_clear_timer() -> void:
+    ic.clear_timer(ic.set_timer(3600, _held_by_callback("cleared")))
+
+
+@update
+def set_interval_timer() -> TimerId:
+    return ic.set_timer_interval(1, _held_by_callback("interval"))
+
+
+@query
+def callbacks_released() -> str:
+    return ",".join(f"{name}={'released' if done else 'held'}" for name, done in released.items()) + f",interval_runs={interval_runs['count']}"

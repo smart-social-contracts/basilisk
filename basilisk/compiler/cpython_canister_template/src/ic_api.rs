@@ -927,30 +927,49 @@ unsafe extern "C" fn ic_is_controller(
 
 // ─── Timers ──────────────────────────────────────────────────────────────────
 
-static mut TIMER_CB_COUNTER: u64 = 0;
+/// What a timer runs. A callable is held by the timer itself, so it is
+/// released with the timer: once a one-shot timer has run, or when a timer
+/// is cleared; an interval keeps its own until then. A str names a
+/// function in __main__, looked up when the timer fires.
+enum TimerCallback {
+    Callable(PyObjectRef),
+    Named(String),
+}
 
-/// Resolve a Python callback by storing it in __main__ globals under a unique
-/// generated name.  We always store the actual callback object rather than
-/// trusting __name__, because functions defined inside exec() (e.g. via
-/// __shell__) live in a per-call namespace that is NOT __main__.
-/// Looking them up by __name__ later would fail with a silent trap.
-unsafe fn resolve_timer_callback(callback: &PyObjectRef) -> String {
-    // If the caller passed a plain string, trust it (explicit name).
-    if let Ok(s) = callback.extract_str() {
-        return s;
+fn timer_callback(callback: PyObjectRef) -> TimerCallback {
+    match callback.extract_str() {
+        Ok(name) => TimerCallback::Named(name),
+        Err(_) => TimerCallback::Callable(callback),
     }
-    // Always store the callback object in __main__ globals so the timer
-    // closure can retrieve it via interpreter.get_global().
-    let id = TIMER_CB_COUNTER;
-    TIMER_CB_COUNTER += 1;
-    let gen_name = format!("_timer_cb_{}", id);
-    let interpreter = crate::INTERPRETER_OPTION.as_mut()
-        .expect("SystemError: missing python interpreter");
-    interpreter.set_global(&gen_name, callback.clone())
-        .unwrap_or_else(|e| {
-            ic_cdk::trap(&format!("Failed to store timer callback: {}", e.to_rust_err_string()));
-        });
-    gen_name
+}
+
+/// Run a timer's callback, and drive it if it returns a generator.
+unsafe fn run_timer_callback(callback: &TimerCallback) {
+    let (py_func, label) = match callback {
+        TimerCallback::Callable(func) => (func.clone(), "timer callback".to_string()),
+        TimerCallback::Named(name) => {
+            let interpreter = crate::INTERPRETER_OPTION.as_mut()
+                .expect("SystemError: missing python interpreter");
+            let func = interpreter.get_global(name).unwrap_or_else(|e| {
+                ic_cdk::trap(&format!("Timer callback '{}' not found: {}", name, e.to_rust_err_string()));
+            });
+            (func, name.clone())
+        }
+    };
+    let empty = basilisk_cpython::PyTuple::new(Vec::new()).unwrap();
+    match py_func.call(&empty.into_object(), None) {
+        Ok(result) => {
+            // If the callback returns a generator, drive it async
+            if result.has_attr("send") {
+                ic_cdk::spawn(async move {
+                    let _ = crate::drive_generator(result, &label).await;
+                });
+            }
+        }
+        Err(e) => {
+            ic_cdk::println!("Timer callback '{}' error: {}", label, e.to_rust_err_string());
+        }
+    }
 }
 
 /// ic.set_timer(delay_secs, callback) -> timer_id
@@ -974,32 +993,10 @@ unsafe extern "C" fn ic_set_timer(
         None => { ic_cdk::trap("set_timer: missing callback"); }
     };
 
-    let func_name = resolve_timer_callback(&callback);
+    let callback = timer_callback(callback);
 
     let delay = std::time::Duration::from_secs(delay_secs);
-    let timer_id = ic_cdk_timers::set_timer(delay, move || {
-        let interpreter = crate::INTERPRETER_OPTION.as_mut()
-            .expect("SystemError: missing python interpreter");
-        let py_func = interpreter.get_global(&func_name)
-            .unwrap_or_else(|e| {
-                ic_cdk::trap(&format!("Timer callback '{}' not found: {}", func_name, e.to_rust_err_string()));
-            });
-        let empty = basilisk_cpython::PyTuple::new(Vec::new()).unwrap();
-        match py_func.call(&empty.into_object(), None) {
-            Ok(result) => {
-                // If the callback returns a generator, drive it async
-                if result.has_attr("send") {
-                    let cb_name = func_name.clone();
-                    ic_cdk::spawn(async move {
-                        let _ = crate::drive_generator(result, &cb_name).await;
-                    });
-                }
-            }
-            Err(e) => {
-                ic_cdk::println!("Timer callback '{}' error: {}", func_name, e.to_rust_err_string());
-            }
-        }
-    });
+    let timer_id = ic_cdk_timers::set_timer(delay, move || run_timer_callback(&callback));
 
     // Return timer_id as int
     let id_val = timer_id.data().as_ffi() as u64;
@@ -1030,32 +1027,10 @@ unsafe extern "C" fn ic_set_timer_interval(
         None => { ic_cdk::trap("set_timer_interval: missing callback"); }
     };
 
-    let func_name = resolve_timer_callback(&callback);
+    let callback = timer_callback(callback);
 
     let interval = std::time::Duration::from_secs(interval_secs);
-    let timer_id = ic_cdk_timers::set_timer_interval(interval, move || {
-        let interpreter = crate::INTERPRETER_OPTION.as_mut()
-            .expect("SystemError: missing python interpreter");
-        let py_func = interpreter.get_global(&func_name)
-            .unwrap_or_else(|e| {
-                ic_cdk::trap(&format!("Timer callback '{}' not found: {}", func_name, e.to_rust_err_string()));
-            });
-        let empty = basilisk_cpython::PyTuple::new(Vec::new()).unwrap();
-        match py_func.call(&empty.into_object(), None) {
-            Ok(result) => {
-                // If the callback returns a generator, drive it async
-                if result.has_attr("send") {
-                    let cb_name = func_name.clone();
-                    ic_cdk::spawn(async move {
-                        let _ = crate::drive_generator(result, &cb_name).await;
-                    });
-                }
-            }
-            Err(e) => {
-                ic_cdk::println!("Timer callback '{}' error: {}", func_name, e.to_rust_err_string());
-            }
-        }
-    });
+    let timer_id = ic_cdk_timers::set_timer_interval(interval, move || run_timer_callback(&callback));
 
     let id_val = timer_id.data().as_ffi() as u64;
     match PyObjectRef::from_u64(id_val) {
