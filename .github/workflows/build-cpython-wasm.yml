@@ -88,6 +88,7 @@ jobs:
             CPYTHON_VERSION: "3.13.0"
             ARTIFACT_REVISION: "ic1" # keep in sync with install_cpython_wasm.sh
             WASI_SDK_VERSION: "24"
+            WASI_SDK_SHA256: "c6c38aab56e5de88adf6c1ebc9c3ae8da72f88ec2b656fb024eda8d4167a0bc5"
         steps:
             - uses: actions/checkout@v4
 
@@ -113,6 +114,7 @@ jobs:
               run: |
                   echo "Downloading WASI SDK ${{ env.WASI_SDK_VERSION }}..."
                   curl -fLO https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${{ env.WASI_SDK_VERSION }}/wasi-sdk-${{ env.WASI_SDK_VERSION }}.0-x86_64-linux.tar.gz
+                  echo "${{ env.WASI_SDK_SHA256 }}  wasi-sdk-${{ env.WASI_SDK_VERSION }}.0-x86_64-linux.tar.gz" | sha256sum --strict -c -
                   tar xzf wasi-sdk-${{ env.WASI_SDK_VERSION }}.0-x86_64-linux.tar.gz
                   sudo mv wasi-sdk-${{ env.WASI_SDK_VERSION }}.0-x86_64-linux /opt/wasi-sdk
                   echo "WASI SDK installed at /opt/wasi-sdk"
@@ -146,7 +148,7 @@ jobs:
 
             - name: Create/Update GitHub Release
               if: github.ref == 'refs/heads/main'
-              uses: softprops/action-gh-release@v2
+              uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
               with:
                   tag_name: cpython-wasm-${{ env.CPYTHON_VERSION }}-${{ env.ARTIFACT_REVISION }}
                   name: CPython ${{ env.CPYTHON_VERSION }} wasm32-wasip1 (${{ env.ARTIFACT_REVISION }})
@@ -173,7 +175,12 @@ jobs:
         env:
             CPYTHON_VERSION: "3.13.0"
             ARTIFACT_REVISION: "ic1" # keep in sync with install_cpython_wasm.sh
-            WASI_SDK_VERSION: "24"
+            # The template's own tools, fixed so that anyone can rebuild a
+            # release's template and compare the bytes.
+            WASI_SDK_VERSION: "25"
+            WASI_SDK_SHA256: "52640dde13599bf127a95499e61d6d640256119456d1af8897ab6725bcf3d89c"
+            RUST_TOOLCHAIN: "1.99.1"
+            WASI2IC_VERSION: "0.2.16"
         steps:
             - uses: actions/checkout@v4
 
@@ -191,22 +198,19 @@ jobs:
             - name: Install WASI SDK
               run: |
                   curl -fLO https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${{ env.WASI_SDK_VERSION }}/wasi-sdk-${{ env.WASI_SDK_VERSION }}.0-x86_64-linux.tar.gz
+                  echo "${{ env.WASI_SDK_SHA256 }}  wasi-sdk-${{ env.WASI_SDK_VERSION }}.0-x86_64-linux.tar.gz" | sha256sum --strict -c -
                   tar xzf wasi-sdk-${{ env.WASI_SDK_VERSION }}.0-x86_64-linux.tar.gz
                   sudo mv wasi-sdk-${{ env.WASI_SDK_VERSION }}.0-x86_64-linux /opt/wasi-sdk
                   /opt/wasi-sdk/bin/clang --version
 
-            - name: Install Rust wasm32-wasip1 target
-              run: rustup target add wasm32-wasip1
+            - name: Install Rust ${{ env.RUST_TOOLCHAIN }} with the wasm32-wasip1 target
+              run: |
+                  rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-wasip1
+                  rustup default "$RUST_TOOLCHAIN"
+                  rustc --version
 
             - name: Install wasi2ic
-              run: cargo install wasi2ic
-
-            - name: Install wasm-opt (binaryen v116)
-              run: |
-                  curl -L https://github.com/WebAssembly/binaryen/releases/download/version_116/binaryen-version_116-x86_64-linux.tar.gz -o /tmp/binaryen.tar.gz
-                  tar xzf /tmp/binaryen.tar.gz -C /tmp
-                  sudo cp /tmp/binaryen-version_116/bin/wasm-opt /usr/local/bin/
-                  wasm-opt --version
+              run: cargo install wasi2ic --version "=$WASI2IC_VERSION" --locked
 
             - name: Build canister template
               run: |
@@ -215,7 +219,8 @@ jobs:
                   cargo build \
                     --manifest-path=basilisk/compiler/cpython_canister_template/Cargo.toml \
                     --target=wasm32-wasip1 \
-                    --release
+                    --release \
+                    --locked
 
             - name: Post-process template wasm
               run: |
@@ -240,6 +245,7 @@ jobs:
                     --manifest-path=basilisk/compiler/cpython_canister_template/Cargo.toml \
                     --target=wasm32-wasip1 \
                     --release \
+                    --locked \
                     --features cedar
 
             - name: Post-process Cedar template wasm
@@ -266,7 +272,7 @@ jobs:
 
             - name: Add template to GitHub Release
               if: github.ref == 'refs/heads/main'
-              uses: softprops/action-gh-release@v2
+              uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
               with:
                   tag_name: cpython-wasm-${{ env.CPYTHON_VERSION }}-${{ env.ARTIFACT_REVISION }}
                   files: |

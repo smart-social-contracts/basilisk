@@ -82,6 +82,12 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
   and result) come from its own directory alone; the other canisters' files only resolve types. A method defined
   inside an `if`, `try` or `with` block could take its metadata from another canister's method of the same name,
   without its guard. One name defined twice in a canister with a different guard or kind stops the build.
+- Releases are signed. A release carries `checksums.txt` with a detached signature by the release key, and the wheel
+  and sdist reach PyPI only from `release-verify.yml`, which checks the signature again, downloads only the files
+  `checksums.txt` lists, compares their sha256 and runs in the `pypi` environment. `publish.yml`, which uploaded with a
+  token what it had just built, and `upload-to-deployer.yml` are gone.
+- The template build installs fixed tools: WASI SDK 25 and 24 (for CPython) checked by sha256, Rust 1.99.1, wasi2ic
+  0.2.16 with its lock file, and the template's own `Cargo.lock` (`--locked`). An unused wasm-opt download is gone.
 
 ### Fixed
 
