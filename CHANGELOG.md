@@ -90,6 +90,7 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
   token what it had just built, and `upload-to-deployer.yml` are gone.
 - The template build installs fixed tools: WASI SDK 25 and 24 (for CPython) checked by sha256, Rust 1.99.1, wasi2ic
   0.2.16 with its lock file, and the template's own `Cargo.lock` (`--locked`). An unused wasm-opt download is gone.
+- The CPython source is checked against the commit of its tag (v3.13.0, 60403a54), after a clone and for a cached tree.
 
 ### Fixed
 

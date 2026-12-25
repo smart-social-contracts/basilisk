@@ -19,6 +19,8 @@ set -euo pipefail
 
 CPYTHON_VERSION="3.13.0"
 CPYTHON_TAG="v${CPYTHON_VERSION}"
+# The commit that tag names; a clone or a cached tree at any other commit is refused.
+CPYTHON_COMMIT="60403a5409ff2c3f3b07dd2ca91a7a3e096839c7"
 ZLIB_VERSION="1.3.1"
 CPYTHON_DIR=""
 OUTPUT_DIR=""
@@ -81,17 +83,23 @@ clone_cpython() {
 
     if [ -d "${CPYTHON_DIR}" ]; then
         log_info "Using cached CPython source at ${CPYTHON_DIR}"
-        return
+    else
+        log_info "Cloning CPython ${CPYTHON_TAG}..."
+        mkdir -p "${cache_dir}"
+
+        git clone --depth 1 --branch "${CPYTHON_TAG}" \
+            https://github.com/python/cpython.git \
+            "${CPYTHON_DIR}"
+
+        log_info "CPython source cloned to ${CPYTHON_DIR}"
     fi
 
-    log_info "Cloning CPython ${CPYTHON_TAG}..."
-    mkdir -p "${cache_dir}"
-
-    git clone --depth 1 --branch "${CPYTHON_TAG}" \
-        https://github.com/python/cpython.git \
-        "${CPYTHON_DIR}"
-
-    log_info "CPython source cloned to ${CPYTHON_DIR}"
+    local head
+    head="$(git -C "${CPYTHON_DIR}" rev-parse HEAD)"
+    if [ "${head}" != "${CPYTHON_COMMIT}" ]; then
+        log_error "CPython source at ${CPYTHON_DIR} is at ${head}, not ${CPYTHON_TAG} (${CPYTHON_COMMIT})"
+        exit 1
+    fi
 }
 
 apply_ic_patches() {
