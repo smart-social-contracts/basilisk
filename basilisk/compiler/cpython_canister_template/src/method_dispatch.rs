@@ -1523,6 +1523,16 @@ impl TypeDefsIndex {
     }
 }
 
+/// Build the lookups derived from TYPE_DEFS, so that queries find them.
+///
+/// A query keeps nothing it builds, so without this each query would build
+/// them again until an update had run: about 35 M and 32 M instructions
+/// with a realm's 729 type definitions.
+pub fn build_type_lookups() {
+    type_defs_index();
+    candid_type_env();
+}
+
 /// The index of TYPE_DEFS, built on first use once TYPE_DEFS is set (it does
 /// not change after canister start).
 fn type_defs_index() -> Rc<TypeDefsIndex> {

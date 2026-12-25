@@ -35,6 +35,9 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
   that worked is refused.
 - `canister_balance128`, `msg_cycles_available128`, `msg_cycles_refunded128` and `msg_cycles_accept128` return their
   full 128-bit value; they were cut to 64 bits, and `msg_cycles_accept128` took at most 2^64 - 1.
+- The lookups built from a canister's type definitions are built at the end of `init` and `post_upgrade`. Built on
+  first use, they were rebuilt by every query until an update had run: about 67 M instructions per query with a
+  realm's 729 type definitions.
 
 ### Fixed
 

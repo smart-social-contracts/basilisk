@@ -92,6 +92,8 @@ fn init() {
 
     // Call user-defined @init function if present
     call_lifecycle_hook("init");
+
+    build_type_lookups();
 }
 
 #[ic_cdk_macros::post_upgrade]
@@ -114,6 +116,8 @@ fn post_upgrade() {
 
     // Restore memfs files from stable memory file store
     call_python_function("_basilisk_load_files");
+
+    build_type_lookups();
 }
 
 #[ic_cdk_macros::pre_upgrade]
