@@ -559,26 +559,42 @@ corrupt:
 /* ------------------------------------------------------------------ */
 /* Memory cap                                                          */
 /*                                                                     */
-/* The MEM and OBJ allocator domains are wrapped once, at the first    */
-/* spawn. While a sandbox is active, each block allocated is charged   */
-/* to it by its usable size and released when freed; past the cap an   */
-/* allocation fails and CPython raises MemoryError. Which sandbox is   */
-/* active is known exactly, because every thread-state swap goes       */
-/* through activate_sandbox()/activate_main() below. With the main     */
-/* interpreter active the wrapper checks one pointer and calls on.     */
+/* The MEM and OBJ allocator domains and the arena allocator (which    */
+/* gives the thread's frame stack its chunks) are wrapped once, at the */
+/* first spawn. While a sandbox is active, each block allocated is     */
+/* charged to it (by its usable size, or by the arena size given) and  */
+/* released when freed; past the cap an allocation fails and CPython   */
+/* raises MemoryError. Which sandbox is active is known exactly,       */
+/* because every thread-state swap goes through activate_sandbox() /   */
+/* activate_main() below. With the main interpreter active the         */
+/* wrapper checks one pointer and calls on.                            */
+/*                                                                     */
+/* What a sandbox's code can make CPython allocate goes through these  */
+/* three. PyMem_RawMalloc() and malloc() serve fixed-size interpreter  */
+/* and thread-state structures, path and locale conversions behind     */
+/* posix and open() (refused in a sandbox), and a compiler temporary   */
+/* in proportion to the code compiled (a constant factor on charged    */
+/* objects). This module's own plain-data buffers use malloc too; they */
+/* are bounded by PD_MAX_BYTES and freed at the end of each call.      */
 /* ------------------------------------------------------------------ */
 
 typedef struct {
     size_t used;  /* bytes of the blocks the sandbox holds */
     size_t limit; /* SIZE_MAX: not capped (creation, or memory_limit=0) */
+    int refused;  /* the cap refused an allocation in the current run */
 } sandbox_memory;
 
 static sandbox_memory *active_memory = NULL; /* NULL: main is active */
 static PyMemAllocatorEx base_mem_allocator, base_obj_allocator;
+static PyObjectArenaAllocator base_arena_allocator;
 static int memory_cap_installed = 0;
 
-static int memory_fits(const sandbox_memory *m, size_t size) {
-    return size <= m->limit && m->used <= m->limit - size;
+static int memory_fits(sandbox_memory *m, size_t size) {
+    if (size <= m->limit && m->used <= m->limit - size) {
+        return 1;
+    }
+    m->refused = 1;
+    return 0;
 }
 
 static void memory_charge(sandbox_memory *m, void *block) {
@@ -634,8 +650,9 @@ static void *capped_realloc(void *ctx, void *ptr, size_t size) {
         return base->realloc(base->ctx, ptr, size);
     }
     size_t old = ptr != NULL ? malloc_usable_size(ptr) : 0;
-    sandbox_memory others = {old < m->used ? m->used - old : 0, m->limit};
+    sandbox_memory others = {old < m->used ? m->used - old : 0, m->limit, 0};
     if (!memory_fits(&others, size)) {
+        m->refused = 1;
         return NULL;
     }
     void *block = base->realloc(base->ctx, ptr, size);
@@ -652,6 +669,28 @@ static void capped_free(void *ctx, void *ptr) {
         memory_release(active_memory, ptr);
     }
     base->free(base->ctx, ptr);
+}
+
+/* Arena blocks (on the host they come from mmap) are charged by the size
+ * CPython passes, which it passes again when it frees them. */
+static void *capped_arena_alloc(void *ctx, size_t size) {
+    sandbox_memory *m = active_memory;
+    if (m != NULL && !memory_fits(m, size)) {
+        return NULL;
+    }
+    void *block = base_arena_allocator.alloc(base_arena_allocator.ctx, size);
+    if (block != NULL && m != NULL) {
+        m->used += size;
+    }
+    return block;
+}
+
+static void capped_arena_free(void *ctx, void *ptr, size_t size) {
+    sandbox_memory *m = active_memory;
+    if (m != NULL && ptr != NULL) {
+        m->used = size < m->used ? m->used - size : 0;
+    }
+    base_arena_allocator.free(base_arena_allocator.ctx, ptr, size);
 }
 
 /* The cap charges a block by malloc_usable_size(), so both domains must
@@ -679,6 +718,10 @@ static int ensure_memory_cap(void) {
                             capped_calloc, capped_realloc, capped_free};
     PyMem_SetAllocator(PYMEM_DOMAIN_MEM, &mem);
     PyMem_SetAllocator(PYMEM_DOMAIN_OBJ, &obj);
+    PyObject_GetArenaAllocator(&base_arena_allocator);
+    PyObjectArenaAllocator arena = {NULL, capped_arena_alloc,
+                                    capped_arena_free};
+    PyObject_SetArenaAllocator(&arena);
     memory_cap_installed = 1;
     return 0;
 }
@@ -936,6 +979,22 @@ static PyInterpreterConfig sandbox_interp_config(void) {
     return config;
 }
 
+/* Release an exception that crosses as text only, with its traceback and
+ * the exceptions chained to it dropped first. Out of memory, CPython raises
+ * a static MemoryError that is never freed; its traceback would otherwise
+ * keep the sandbox's last frames alive after the call. */
+static void release_exception(PyObject *exc) {
+    for (int i = 0; exc != NULL && i < 64; i++) {
+        PyObject *context = PyException_GetContext(exc);
+        PyException_SetTraceback(exc, Py_None);
+        PyException_SetContext(exc, NULL);
+        PyException_SetCause(exc, NULL);
+        Py_DECREF(exc);
+        exc = context;
+    }
+    Py_XDECREF(exc);
+}
+
 /* Capture the current (sub)interpreter's pending exception as text into
  * buf. Must be called with the failing interpreter active. Clears the
  * error. In a sandbox this runs sandboxed code: the exception's __str__,
@@ -967,7 +1026,7 @@ static void capture_error_text(char *buf, size_t buflen) {
         Py_XDECREF(s);
         Py_XDECREF(tname);
     }
-    Py_DECREF(exc);
+    release_exception(exc);
     PyErr_Clear();
 }
 
@@ -1028,6 +1087,19 @@ static void report_spent_budget(const sandbox_handle *h, char *text,
              (unsigned long long)h->budget);
     if (strstr(text, spent) == NULL) {
         snprintf(text, len, "BudgetExceeded: %s", spent);
+    }
+}
+
+/* A run that failed after the cap refused an allocation says so: on that
+ * path CPython 3.13.0 can lose the MemoryError itself while it unwinds
+ * deep frames (frame.c take_ownership clears it), and the text would
+ * otherwise be a bare SystemError. */
+static void report_memory_cap(const sandbox_handle *h, char *text,
+                              size_t len) {
+    size_t n = strlen(text);
+    if (h->memory.refused && n < len) {
+        snprintf(text + n, len - n, " (memory cap of %zu bytes reached)",
+                 h->memory.limit);
     }
 }
 
@@ -1371,7 +1443,7 @@ static PyObject *sandbox_spawn(PyObject *self, PyObject *args) {
     /* Fresh for every spawn: nothing is carried over from the handle's
      * last sandbox. Charged, but not capped, while CPython creates the
      * interpreter and spawn bootstraps it. */
-    h->memory = (sandbox_memory){0, SIZE_MAX};
+    h->memory = (sandbox_memory){0, SIZE_MAX, 0};
 
     /* --- 3. Create the isolated subinterpreter --- */
     PyThreadState *main_ts = PyThreadState_Get();
@@ -1512,6 +1584,7 @@ static PyObject *sandbox_spawn(PyObject *self, PyObject *args) {
         if (result == NULL) {
             capture_error_text(errbuf, sizeof(errbuf));
             report_spent_budget(h, errbuf, sizeof(errbuf));
+            report_memory_cap(h, errbuf, sizeof(errbuf));
             Py_DECREF(globals);
             teardown_handle(h, main_ts);
             /* Plain-data boundary: only the TEXT of the sandbox error
@@ -1613,6 +1686,7 @@ static PyObject *sandbox_call(PyObject *self, PyObject *args) {
 
     /* --- Into the sandbox --- */
     activate_sandbox(h);
+    h->memory.refused = 0;
 
     int failed = 0;
     pd_buf resp = {0};
@@ -1643,6 +1717,7 @@ static PyObject *sandbox_call(PyObject *self, PyObject *args) {
             if (result == NULL) {
                 capture_error_text(errtext, sizeof(errtext));
                 report_spent_budget(h, errtext, sizeof(errtext));
+                report_memory_cap(h, errtext, sizeof(errtext));
                 failed = 1;
             }
             else {

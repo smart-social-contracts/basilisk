@@ -954,6 +954,23 @@ def test_sandbox_hardening() -> Vec[str]:
     finally:
         sb.close_subinterpreter(hd)
 
+    unused = "".join(f"        v{i} = 0\n" for i in range(2000))
+    src = ("import sys\n"
+           "sys.setrecursionlimit(10000)\n"
+           "def deep(n):\n"
+           "    if n < 0:\n" + unused +
+           "    return deep(n - 1) if n else 0\n")
+    h = sb.sha256(src)
+    sb.approve_hash(h)
+    hd = sb.spawn_subinterpreter(src, h, "", (), None, 100_000_000,
+                                 24 * 1024 * 1024)
+    try:
+        _refused(results, "call frames count against the memory cap",
+                 lambda: sb.call_in_subinterpreter(hd, "deep", {"n": 9000}),
+                 "memory cap of 25165824 bytes reached")
+    finally:
+        sb.close_subinterpreter(hd)
+
     _refused(results, "a NaN fails a field's limits",
              lambda: commit_result(
                  {"writes": [{"cls": "Order", "id": "o1",

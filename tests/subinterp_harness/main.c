@@ -1363,6 +1363,48 @@ int main(void) {
     ) == 0, "memory cap: failed spawns and capped teardowns leave every "
             "handle clean");
 
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        "MiB = 1024 * 1024\n"
+        /* Frames take their memory from the arena allocator, a third one
+         * next to MEM and OBJ: deep calls of a function with many locals
+         * are charged too, whether Python, C or a generator calls them. */
+        "unused = ''.join('        v%d = 0\\n' % i for i in range(2000))\n"
+        "src = ('import sys\\n'\n"
+        "       'sys.setrecursionlimit(10000)\\n'\n"
+        "       'def deep(n):\\n'\n"
+        "       '    if n < 0:\\n' + unused +\n"
+        "       '    return deep(n - 1) if n else 0\\n'\n"
+        "       'def gen(n):\\n'\n"
+        "       '    if n < 0:\\n' + unused +\n"
+        "       '    if n:\\n'\n"
+        "       '        yield from gen(n - 1)\\n'\n"
+        "       '    yield 0\\n'\n"
+        "       'def run(how):\\n'\n"
+        "       '    if how == \"python\":\\n'\n"
+        "       '        deep(9000)\\n'\n"
+        "       '    elif how == \"from C\":\\n'\n"
+        "       '        sorted([1, 2], key=lambda x: deep(9000))\\n'\n"
+        "       '    else:\\n'\n"
+        "       '        list(gen(9000))\\n'\n"
+        "       'def hold(n):\\n'\n"
+        "       '    return len(bytearray(n * 1024 * 1024))\\n')\n"
+        "h = sb.sha256(src)\n"
+        "sb.approve_hash(h)\n"
+        "hd = sb.spawn_subinterpreter(src, h, '', (), None, 10**8, 24 * MiB)\n"
+        "for how in ('python', 'from C', 'generator'):\n"
+        "    try:\n"
+        "        sb.call_in_subinterpreter(hd, 'run', {'how': how})\n"
+        "        raise AssertionError(how + ': 9000 frames ran under 24 MiB')\n"
+        /* CPython can lose the MemoryError itself while it unwinds deep
+         * frames; the text still names the cap. */
+        "    except RuntimeError as e:\n"
+        "        assert 'memory cap of %d bytes reached' % (24 * MiB) in str(e), e\n"
+        /* The frames' memory came back: most of the cap is free again. */
+        "    assert sb.call_in_subinterpreter(hd, 'hold', {'n': 16}) == 16 * MiB\n"
+        "sb.close_subinterpreter(hd)\n"
+    ) == 0, "memory cap: call frames are charged, and released");
+
 
     Py_Finalize();
 
