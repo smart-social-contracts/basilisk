@@ -89,5 +89,12 @@ instructions, and a single nat of 100 KB ran a method or a callback to the instr
 - An `opt` or `vec` type alias that refers to itself (`Nest = Vec["Nest"]`) becomes `text` when it is a method's
   return type, so such a method cannot return its value. Wrap the recursion in a record instead
   (`class Node(Record): child: Opt["Node"]`), which works at any depth up to the nesting limit.
+- Text with surrogates, which JSON writes as `\uD800` to `\uDFFF` escapes:
+  - A pair (`"\ud83d\ude00"`, how Python's `json.dumps` writes an emoji) is read by `json.loads` as the one character
+    it stands for. Before 0.15.2 it became two lone surrogates.
+  - A lone surrogate (a single `"\ud800"`, sent on purpose) stays in the str, as in CPython. Storing it in a stable
+    structure or writing it to a file raises `UnicodeEncodeError`, which can be caught.
+  - In a reply, a lone surrogate ends the method after it has returned, where no `try` reaches: such text cannot be
+    sent as Candid text. Check text that came from outside before you return it.
 - `json.dumps` on the canister writes non-ASCII characters as they are, whatever `ensure_ascii` says. So
   `len(json.dumps(x))` counts characters, not bytes; a size limit in bytes needs `len(json.dumps(x).encode())`.
