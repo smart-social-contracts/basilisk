@@ -96,6 +96,8 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
 
 ### Fixed
 
+- The built-in `__browse__` (`__basilisk_features__ = ["browse"]`) answers controllers only, as since 0.16.0. On the
+  0.15 line it was a public query that returned every key and value of the canister's stable structures.
 - `basilisk.canisters.icrc` reads the `memo` of an index canister's transactions as bytes (`opt blob`), as the index
   sends it. It was declared `opt vec nat`, so every memo arrived as `None`.
 - A recursive value deeper than 8 levels arrives whole, in replies and in outgoing calls. From v0.8.45 to v0.17.0,
