@@ -1116,9 +1116,20 @@ def _extract_subscript_elements(slice_node) -> list:
     return [slice_node]
 
 
-def extract_methods_from_python(python_source: str) -> List[Dict]:
+class GuardError(ValueError):
+    """A guard is written where the canister cannot run it."""
+
+
+_LIFECYCLE_DECORATORS = ("init", "pre_upgrade", "post_upgrade", "heartbeat", "inspect_message")
+
+
+def extract_methods_from_python(python_source: str, check_guards: bool = True) -> List[Dict]:
     """
     Extract method declarations from Python source code.
+
+    With check_guards, a guard the canister cannot run raises GuardError,
+    naming every such method: a guard that is not a plain name, ** arguments
+    that may hold one, and a guard on a lifecycle hook, which never runs it.
 
     Looks for @query and @update decorators and extracts function signatures.
     Parses Record, Variant, and Tuple class definitions to resolve complex types.
@@ -1202,6 +1213,8 @@ def extract_methods_from_python(python_source: str) -> List[Dict]:
                     return "record { " + "; ".join(field_strs) + " }"
         return "text"  # fallback
 
+    guard_errors = []
+
     for node in ast.walk(tree):
         if not isinstance(node, ast.FunctionDef):
             continue
@@ -1218,10 +1231,6 @@ def extract_methods_from_python(python_source: str) -> List[Dict]:
                     dec_name = decorator.func.id
                 elif isinstance(decorator.func, ast.Attribute):
                     dec_name = decorator.func.attr
-                # Extract keyword arguments (e.g. guard=my_guard)
-                for kw in decorator.keywords:
-                    if kw.arg == "guard" and isinstance(kw.value, ast.Name):
-                        dec_kwargs["guard"] = kw.value.id
             elif isinstance(decorator, ast.Attribute):
                 dec_name = decorator.attr
 
@@ -1229,6 +1238,31 @@ def extract_methods_from_python(python_source: str) -> List[Dict]:
                             "post_upgrade", "heartbeat", "inspect_message",
                             "composite_query"):
                 method_type = dec_name
+                # Keyword arguments (e.g. guard=my_guard)
+                for kw in decorator.keywords if isinstance(decorator, ast.Call) else ():
+                    where = f"@{dec_name} on {node.name}()"
+                    if kw.arg is None:
+                        guard_errors.append(
+                            f"{where}: the build cannot see a guard inside ** arguments; "
+                            "write it as guard=<name of the guard function>"
+                        )
+                    elif kw.arg != "guard":
+                        continue
+                    elif isinstance(kw.value, ast.Constant) and kw.value.value is None:
+                        continue
+                    elif dec_name in _LIFECYCLE_DECORATORS:
+                        guard_errors.append(
+                            f"{where}: a guard on @{dec_name} is never run; check the caller "
+                            "inside the function instead"
+                        )
+                    elif not isinstance(kw.value, ast.Name):
+                        guard_errors.append(
+                            f"{where}: guard={ast.unparse(kw.value)} is not run; a guard must be the plain "
+                            "name of a function, such as guard=only_owner (import it by name: "
+                            "from auth import only_owner)"
+                        )
+                    else:
+                        dec_kwargs["guard"] = kw.value.id
                 if "guard" in dec_kwargs:
                     guard_name = dec_kwargs["guard"]
 
@@ -1288,6 +1322,9 @@ def extract_methods_from_python(python_source: str) -> List[Dict]:
             methods.append(entry)
         else:
             lifecycle[method_type] = entry
+
+    if check_guards and guard_errors:
+        raise GuardError("\n".join(guard_errors))
 
     # Store type_defs in the return for .did generation
     return methods, type_defs, lifecycle
@@ -1472,7 +1509,11 @@ if __name__ == "__main__":
         type_defs = {}
         lifecycle = {}
     else:
-        methods, type_defs, lifecycle = extract_methods_from_python(python_source)
+        try:
+            methods, type_defs, lifecycle = extract_methods_from_python(python_source)
+        except GuardError as e:
+            print(f"A guard the canister cannot run:\n{e}")
+            sys.exit(1)
 
     print(f"Extracted {len(methods)} canister methods:")
     for m in methods:

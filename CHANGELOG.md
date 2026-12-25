@@ -74,6 +74,10 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
   its canonical text: other text, or more than 29 bytes, makes the call fail ("Failed to encode the call's arguments
   to Candid") instead of being written as given. A value of a type the text encoding does not know raises
   `TypeError` there; it used to be written as `str()` of the value.
+- The build stops with an error that names the method for a guard the canister would not run: a `guard=` that is not
+  the plain name of a function (`guard=auth.only_owner`, `guard=require("admin")`), decorator arguments passed with
+  `**`, and any guard on `@init`, `@post_upgrade`, `@pre_upgrade`, `@heartbeat` or `@inspect_message`. Such a guard
+  was left out without a word, and the method or hook ran for every caller. `guard=None` still means no guard.
 
 ### Fixed
 

@@ -46,6 +46,13 @@ def build_wasm_binary_or_exit(
     build_with_template(paths, canister_name, cargo_env, verbose)
 
 
+def _exit_for_guards(error: Exception):
+    print(red("\n💣 Basilisk error: a guard the canister cannot run"))
+    print(error)
+    print("💀 Build failed")
+    sys.exit(1)
+
+
 def _get_frozen_stdlib_preamble() -> str:
     """Return pure-Python stdlib modules to prepend to user source for CPython template mode.
 
@@ -67,6 +74,7 @@ def build_with_template(
     + method metadata as passive data segments (~seconds).
     """
     from basilisk.wasm_manipulator import (
+        GuardError,
         manipulate_wasm,
         extract_methods_from_python,
         extract_features_from_python,
@@ -103,7 +111,10 @@ def build_with_template(
                     with open(os.path.join(root, fname), "r") as f:
                         entry_dir_sources.append(f.read())
         entry_raw = "\n".join(entry_dir_sources)
-        entry_methods, entry_type_defs, entry_lifecycle = extract_methods_from_python(entry_raw)
+        try:
+            entry_methods, entry_type_defs, entry_lifecycle = extract_methods_from_python(entry_raw)
+        except GuardError as e:
+            _exit_for_guards(e)
         entry_method_names = {m["name"] for m in entry_methods}
         entry_lifecycle_keys = set(entry_lifecycle.keys())
 
@@ -130,7 +141,8 @@ def build_with_template(
                     with open(os.path.join(root, fname), "r") as f:
                         all_sources.append(f.read())
         all_raw = "\n".join(all_sources)
-        all_methods, type_defs, all_lifecycle = extract_methods_from_python(all_raw)
+        # Guards were checked on the entry directory's methods, the only ones kept.
+        all_methods, type_defs, all_lifecycle = extract_methods_from_python(all_raw, check_guards=False)
 
         # Filter: keep only methods/lifecycle from the entry directory
         # Deduplicate by name (other canisters may define methods with the same name)
@@ -145,7 +157,10 @@ def build_with_template(
         # (e.g. StatusRecord defined differently in multiple canisters)
         type_defs.update(entry_type_defs)
     else:
-        methods, type_defs, lifecycle = extract_methods_from_python(python_source)
+        try:
+            methods, type_defs, lifecycle = extract_methods_from_python(python_source)
+        except GuardError as e:
+            _exit_for_guards(e)
     if verbose:
         print(f"Extracted {len(methods)} canister methods from Python source")
         for m in methods:
