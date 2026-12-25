@@ -149,6 +149,13 @@ int main(void) {
 
     Py_Initialize();
 
+    /* The main interpreter's allocators, to compare at the end. */
+    PyMemAllocatorEx main_mem, main_obj;
+    PyObjectArenaAllocator main_arena;
+    PyMem_GetAllocator(PYMEM_DOMAIN_MEM, &main_mem);
+    PyMem_GetAllocator(PYMEM_DOMAIN_OBJ, &main_obj);
+    PyObject_GetArenaAllocator(&main_arena);
+
     /* --- Main interpreter: functional sanity of the converted stubs --- */
     CHECK(run(
         "import b5k_signal, b5k_operator, b5k_collections, b5k_sre\n"
@@ -1405,6 +1412,21 @@ int main(void) {
         "sb.close_subinterpreter(hd)\n"
     ) == 0, "memory cap: call frames are charged, and released");
 
+
+    /* After every sandbox above, the main interpreter allocates exactly
+     * as before: the memory cap's wrappers are in place only while a
+     * sandbox runs. */
+    {
+        PyMemAllocatorEx mem, obj;
+        PyObjectArenaAllocator arena;
+        PyMem_GetAllocator(PYMEM_DOMAIN_MEM, &mem);
+        PyMem_GetAllocator(PYMEM_DOMAIN_OBJ, &obj);
+        PyObject_GetArenaAllocator(&arena);
+        CHECK(memcmp(&mem, &main_mem, sizeof(mem)) == 0 &&
+              memcmp(&obj, &main_obj, sizeof(obj)) == 0 &&
+              memcmp(&arena, &main_arena, sizeof(arena)) == 0,
+              "memory cap: the main interpreter keeps its own allocators");
+    }
 
     Py_Finalize();
 

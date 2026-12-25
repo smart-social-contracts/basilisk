@@ -566,8 +566,10 @@ corrupt:
 /* released when freed; past the cap an allocation fails and CPython   */
 /* raises MemoryError. Which sandbox is active is known exactly,       */
 /* because every thread-state swap goes through activate_sandbox() /   */
-/* activate_main() below. With the main interpreter active the         */
-/* wrapper checks one pointer and calls on.                            */
+/* activate_main() below. The wrapped allocators are in place only     */
+/* while a sandbox is active: the main interpreter runs on CPython's   */
+/* own, exactly as before. Both allocate from the same malloc, so a    */
+/* block may be freed under either.                                    */
 /*                                                                     */
 /* What a sandbox's code can make CPython allocate goes through these  */
 /* three. PyMem_RawMalloc() and malloc() serve fixed-size interpreter  */
@@ -587,7 +589,9 @@ typedef struct {
 static sandbox_memory *active_memory = NULL; /* NULL: main is active */
 static PyMemAllocatorEx base_mem_allocator, base_obj_allocator;
 static PyObjectArenaAllocator base_arena_allocator;
-static int memory_cap_installed = 0;
+static PyMemAllocatorEx capped_mem_allocator, capped_obj_allocator;
+static PyObjectArenaAllocator capped_arena_allocator;
+static int memory_cap_ready = 0;
 
 static int memory_fits(sandbox_memory *m, size_t size) {
     if (size <= m->limit && m->used <= m->limit - size) {
@@ -697,7 +701,7 @@ static void capped_arena_free(void *ctx, void *ptr, size_t size) {
  * allocate with malloc itself, as CPython built --without-pymalloc does
  * (the canister's build); spawn refuses otherwise. */
 static int ensure_memory_cap(void) {
-    if (memory_cap_installed) {
+    if (memory_cap_ready) {
         return 0;
     }
     PyMemAllocatorEx raw;
@@ -712,18 +716,34 @@ static int ensure_memory_cap(void) {
                         "--without-pymalloc)");
         return -1;
     }
-    PyMemAllocatorEx mem = {&base_mem_allocator, capped_malloc,
-                            capped_calloc, capped_realloc, capped_free};
-    PyMemAllocatorEx obj = {&base_obj_allocator, capped_malloc,
-                            capped_calloc, capped_realloc, capped_free};
-    PyMem_SetAllocator(PYMEM_DOMAIN_MEM, &mem);
-    PyMem_SetAllocator(PYMEM_DOMAIN_OBJ, &obj);
     PyObject_GetArenaAllocator(&base_arena_allocator);
-    PyObjectArenaAllocator arena = {NULL, capped_arena_alloc,
-                                    capped_arena_free};
-    PyObject_SetArenaAllocator(&arena);
-    memory_cap_installed = 1;
+    capped_mem_allocator = (PyMemAllocatorEx){
+        &base_mem_allocator, capped_malloc, capped_calloc, capped_realloc,
+        capped_free};
+    capped_obj_allocator = (PyMemAllocatorEx){
+        &base_obj_allocator, capped_malloc, capped_calloc, capped_realloc,
+        capped_free};
+    capped_arena_allocator = (PyObjectArenaAllocator){
+        NULL, capped_arena_alloc, capped_arena_free};
+    memory_cap_ready = 1;
     return 0;
+}
+
+/* Charge what follows to m (a sandbox's), or to nobody (NULL: main). The
+ * wrapped allocators are installed when a sandbox becomes active and
+ * CPython's own are put back when the main interpreter does. */
+static void use_memory_of(sandbox_memory *m) {
+    if (m != NULL && active_memory == NULL) {
+        PyMem_SetAllocator(PYMEM_DOMAIN_MEM, &capped_mem_allocator);
+        PyMem_SetAllocator(PYMEM_DOMAIN_OBJ, &capped_obj_allocator);
+        PyObject_SetArenaAllocator(&capped_arena_allocator);
+    }
+    else if (m == NULL && active_memory != NULL) {
+        PyMem_SetAllocator(PYMEM_DOMAIN_MEM, &base_mem_allocator);
+        PyMem_SetAllocator(PYMEM_DOMAIN_OBJ, &base_obj_allocator);
+        PyObject_SetArenaAllocator(&base_arena_allocator);
+    }
+    active_memory = m;
 }
 
 /* ------------------------------------------------------------------ */
@@ -771,12 +791,12 @@ static sandbox_handle sandbox_handles[SANDBOX_MAX_HANDLES];
  * whose allocations follow. */
 static void activate_sandbox(sandbox_handle *h) {
     PyThreadState_Swap(h->tstate);
-    active_memory = &h->memory;
+    use_memory_of(&h->memory);
 }
 
 static void activate_main(PyThreadState *main_ts) {
     PyThreadState_Swap(main_ts);
-    active_memory = NULL;
+    use_memory_of(NULL);
 }
 
 static int action_is_allowed(const sandbox_handle *h, const char *action) {
@@ -1034,9 +1054,9 @@ static void capture_error_text(char *buf, size_t buflen) {
  * Safe to call with either the subinterpreter or main active. */
 static void teardown_handle(sandbox_handle *h, PyThreadState *main_ts) {
     if (PyThreadState_Get() != h->tstate) {
-        activate_sandbox(h);
+        PyThreadState_Swap(h->tstate);
     }
-    active_memory = &h->memory;
+    use_memory_of(&h->memory);
     /* Finalization runs sandboxed code (__del__, atexit and weakref
      * callbacks). It cannot call the host, and the meter stays on until
      * the interpreter is gone, with a budget of its own. The meter's
@@ -1452,7 +1472,7 @@ static PyObject *sandbox_spawn(PyObject *self, PyObject *args) {
     PyInterpreterConfig config = sandbox_interp_config();
 
     sandbox_creating = 1;
-    active_memory = &h->memory;
+    use_memory_of(&h->memory);
     PyStatus status = Py_NewInterpreterFromConfig(&sub_ts, &config);
     sandbox_creating = 0;
     if (PyStatus_Exception(status)) {
