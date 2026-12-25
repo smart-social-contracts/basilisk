@@ -12,7 +12,7 @@ pub fn basilisk_ic_create_module() -> Result<PyObjectRef, basilisk_cpython::PyEr
     // Method table for the _basilisk_ic module.
     // Must hold every add_method! below plus one null sentinel; grow it when
     // adding a method (an off-by-one here traps canister_init with a bounds panic).
-    static mut METHODS: [ffi::PyMethodDef; 78] = unsafe { core::mem::zeroed() };
+    static mut METHODS: [ffi::PyMethodDef; 79] = unsafe { core::mem::zeroed() };
 
     unsafe {
         let methods = &mut METHODS;
@@ -54,6 +54,7 @@ pub fn basilisk_ic_create_module() -> Result<PyObjectRef, basilisk_cpython::PyEr
         add_method!("msg_cycles_accept", ic_msg_cycles_accept, ffi::METH_O);
         add_method!("msg_cycles_accept128", ic_msg_cycles_accept128, ffi::METH_O);
         add_method!("performance_counter", ic_performance_counter, ffi::METH_O);
+        add_method!("random_bytes", ic_random_bytes, ffi::METH_O);
         add_method!("print", ic_print, ffi::METH_O);
         add_method!("reject", ic_reject, ffi::METH_O);
         add_method!("reply_raw", ic_reply_raw, ffi::METH_O);
@@ -649,6 +650,37 @@ unsafe extern "C" fn ic_performance_counter(
     };
     let count = ic_cdk::api::performance_counter(counter_type);
     match PyObjectRef::from_u64(count) {
+        Ok(obj) => obj.into_ptr(),
+        Err(_) => core::ptr::null_mut(),
+    }
+}
+
+/// ic.random_bytes(n) -> bytes from the canister's cryptographic random
+/// generator, seeded with raw_rand just after init and post_upgrade; it
+/// raises RuntimeError until then. os.urandom, secrets and uuid4 draw here.
+unsafe extern "C" fn ic_random_bytes(
+    _self: *mut ffi::PyObject,
+    arg: *mut ffi::PyObject,
+) -> *mut ffi::PyObject {
+    let obj = match PyObjectRef::from_borrowed(arg) {
+        Some(o) => o,
+        None => return core::ptr::null_mut(),
+    };
+    let n: usize = match obj.extract_u64() {
+        Ok(v) => match fits(v, "random_bytes: n") { Ok(n) => n, Err(e) => return e.raise() },
+        Err(e) => return raise_argument_error("random_bytes: n must be a non-negative int", e),
+    };
+    if !crate::python_init::randomness_seeded() {
+        return basilisk_cpython::PyError::new(
+            "RuntimeError",
+            "random bytes are not available yet: the canister's random generator is seeded from raw_rand just \
+             after init and post_upgrade, so it cannot be used in them or in the first messages after",
+        )
+        .raise();
+    }
+    let mut buf = vec![0u8; n];
+    ic_wasi_polyfill::__ic_custom_random_get(buf.as_mut_ptr(), n);
+    match PyObjectRef::from_bytes(&buf) {
         Ok(obj) => obj.into_ptr(),
         Err(_) => core::ptr::null_mut(),
     }

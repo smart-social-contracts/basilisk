@@ -58,20 +58,6 @@ static mut PRINCIPAL_CLASS_OPTION: Option<basilisk_cpython::PyObjectRef> = None;
 /// so that ic.reply() knows how to encode the value.
 static mut CURRENT_RETURN_TYPE: Option<String> = None;
 
-// ─── RNG ────────────────────────────────────────────────────────────────────
-
-#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-fn rng_seed() {
-    ic_cdk::spawn(async move {
-        let result: ic_cdk::api::call::CallResult<(Vec<u8>,)> =
-            ic_cdk::api::management_canister::main::raw_rand().await;
-        match result {
-            Ok((randomness,)) => ic_wasi_polyfill::init_seed(&randomness),
-            Err(err) => panic!("{:?}", err),
-        };
-    });
-}
-
 // ─── Canister lifecycle ─────────────────────────────────────────────────────
 
 #[ic_cdk_macros::init]

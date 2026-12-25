@@ -43,6 +43,13 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
   realm's 729 type definitions.
 - A file that cannot be restored from stable memory after an upgrade is reported in the canister log, with its name
   and the reason; it was skipped without a word.
+- `os.urandom`, `secrets`, `uuid.uuid4` and `random.SystemRandom` take their bytes from a cryptographic generator
+  seeded with all 32 bytes of `raw_rand`, and raise `RuntimeError` until it is seeded, a few rounds after init and
+  after every upgrade. Before, `os.urandom` returned zeros, and `secrets` and `uuid4` came from a Mersenne Twister
+  that started from seed 0 and was then seeded with 32 bits of `raw_rand`, so their values could be worked out.
+  `random.seed` uses the whole seed, `random.Random()` seeds from `os.urandom`, a `raw_rand` that fails is asked
+  again, and `secrets.token_urlsafe` gives URL-safe text (it gave `+` and `/`). See `docs/RANDOMNESS.md`, which also
+  says why two queries in a row draw the same bytes.
 - An `ic` function given an argument it cannot use raises a Python exception the code can catch, where it trapped:
   `ic.candid_encode` or `ic.is_controller` given text that is not UTF-8 (a lone surrogate, for example) raises
   `ValueError`, a cycles amount that is not an int raises `TypeError`, and so on for `candid_decode`, `notify_raw`,

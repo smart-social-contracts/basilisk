@@ -22,6 +22,15 @@ import builtins as _builtins
 _orig_import = _builtins.__import__
 _ModuleType = type(_sys)
 
+
+def _canister_random_bytes(n):
+    """os.urandom on the canister: bytes from its cryptographic random
+    generator, which is seeded with raw_rand just after init and
+    post_upgrade. Until then it raises RuntimeError, rather than give
+    bytes anyone could foresee."""
+    import _basilisk_ic
+    return _basilisk_ic.random_bytes(n)
+
 # Known Python stdlib top-level module names.
 # _wasi_safe_import only stubs these (plus _-prefixed internal modules)
 # so that truly non-existent modules raise ModuleNotFoundError normally.
@@ -1034,7 +1043,7 @@ def _install_memfs():
         m.getpid = lambda: 1
         m.getenv = lambda key, default=None: None
         m.cpu_count = lambda: 1
-        m.urandom = lambda n: bytes(n)
+        m.urandom = _canister_random_bytes
 
         def _listdir(path="."):
             path = _normpath(path)
@@ -1572,23 +1581,59 @@ def _register_random():
         def __init__(self, x=None):
             self._mt = [0] * _N
             self._mti = _N + 1
-            if x is not None:
-                self.seed(x)
-            else:
-                self.seed(0)
+            self.seed(x)
 
         def seed(self, a=None):
+            """Seed with all of `a`, as CPython does for an int: the same int
+            gives the same numbers as CPython's random. Without `a`, seed from
+            os.urandom; before the canister's generator is seeded (during init
+            and post_upgrade), from 0."""
             if a is None:
-                a = 0
+                try:
+                    a = _canister_random_bytes(32)
+                except RuntimeError:
+                    a = 0
+            if isinstance(a, str):
+                a = a.encode('utf-8')
             if isinstance(a, (bytes, bytearray)):
-                # Convert bytes to integer (big-endian)
                 a = int.from_bytes(a, 'big')
             if isinstance(a, float):
                 a = int(a)
-            a = abs(a)
-            self._mt[0] = a & 0xffffffff
+            self._init_by_array(abs(a))
+
+        def _init_genrand(self, s):
+            mt = self._mt
+            mt[0] = s & 0xffffffff
             for i in range(1, _N):
-                self._mt[i] = (1812433253 * (self._mt[i - 1] ^ (self._mt[i - 1] >> 30)) + i) & 0xffffffff
+                mt[i] = (1812433253 * (mt[i - 1] ^ (mt[i - 1] >> 30)) + i) & 0xffffffff
+            self._mti = _N
+
+        def _init_by_array(self, a):
+            key = []
+            while True:
+                key.append(a & 0xffffffff)
+                a >>= 32
+                if not a:
+                    break
+            self._init_genrand(19650218)
+            mt = self._mt
+            i, j = 1, 0
+            for _ in range(max(_N, len(key))):
+                mt[i] = ((mt[i] ^ ((mt[i - 1] ^ (mt[i - 1] >> 30)) * 1664525)) + key[j] + j) & 0xffffffff
+                i += 1
+                j += 1
+                if i >= _N:
+                    mt[0] = mt[_N - 1]
+                    i = 1
+                if j >= len(key):
+                    j = 0
+            for _ in range(_N - 1):
+                mt[i] = ((mt[i] ^ ((mt[i - 1] ^ (mt[i - 1] >> 30)) * 1566083941)) - i) & 0xffffffff
+                i += 1
+                if i >= _N:
+                    mt[0] = mt[_N - 1]
+                    i = 1
+            mt[0] = 0x80000000
             self._mti = _N
 
         def _generate(self):
@@ -1655,11 +1700,30 @@ def _register_random():
             x = int.from_bytes(bytes([self._genrand_int32() & 0xff for _ in range(numbytes)]), 'big')
             return x >> (numbytes * 8 - k)
 
+    class SystemRandom(Random):
+        """Random numbers from os.urandom, the canister's cryptographic
+        generator; it has no state to seed."""
+        def __init__(self, x=None):
+            pass
+
+        def seed(self, a=None):
+            pass
+
+        def random(self):
+            return (int.from_bytes(_canister_random_bytes(7), 'big') >> 3) * (1.0 / 9007199254740992.0)
+
+        def getrandbits(self, k):
+            if k <= 0:
+                raise ValueError("number of bits must be greater than zero")
+            numbytes = (k + 7) // 8
+            return int.from_bytes(_canister_random_bytes(numbytes), 'big') >> (numbytes * 8 - k)
+
     _inst = Random()
 
     m = type(_sys)("random")
     m.__file__ = "<frozen random>"
     m.Random = Random
+    m.SystemRandom = SystemRandom
     m.seed = _inst.seed
     m.random = _inst.random
     m.randint = _inst.randint
@@ -2502,8 +2566,7 @@ def _register_os():
         if not hasattr(_os, 'remove'):
             _os.remove = lambda p: None
         if not hasattr(_os, 'urandom'):
-            import random as _rnd
-            _os.urandom = lambda n: bytes(_rnd.getrandbits(8) for _ in range(n))
+            _os.urandom = _canister_random_bytes
 
         # Real makedirs using os.mkdir + os.path.exists
         if hasattr(_os, 'mkdir'):
@@ -2568,7 +2631,6 @@ del _register_traceback
 
 # --- frozen stdlib: uuid module ---
 def _register_uuid():
-    import random as _rnd
 
     class UUID:
         __slots__ = ('int',)
@@ -2593,7 +2655,7 @@ def _register_uuid():
             return hash(self.int)
 
     def uuid4():
-        bits = _rnd.getrandbits(128)
+        bits = int.from_bytes(_canister_random_bytes(16), 'big')
         bits = (bits & ~(0xf << 76)) | (4 << 76)
         bits = (bits & ~(0x3 << 62)) | (0x2 << 62)
         return UUID(int=bits)
@@ -2807,14 +2869,14 @@ del _register_math
 
 # --- frozen stdlib: secrets module ---
 def _register_secrets():
-    import random as _rnd
     def token_bytes(nbytes=32):
-        return bytes(_rnd.getrandbits(8) for _ in range(nbytes))
+        return _canister_random_bytes(nbytes)
     def token_hex(nbytes=32):
         return token_bytes(nbytes).hex()
     def token_urlsafe(nbytes=32):
         import base64 as _b64
-        return _b64.b64encode(token_bytes(nbytes)).rstrip(b'=').decode('ascii')
+        encoded = _b64.b64encode(token_bytes(nbytes)).translate(bytes.maketrans(b'+/', b'-_'))
+        return encoded.rstrip(b'=').decode('ascii')
     m = type(_sys)("secrets")
     m.__file__ = "<frozen secrets>"
     m.token_bytes = token_bytes

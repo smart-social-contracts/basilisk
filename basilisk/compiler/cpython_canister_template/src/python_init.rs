@@ -164,31 +164,52 @@ pub fn cpython_full_init(python_code: &str) {
         crate::CPYTHON_INIT_DONE = true;
     }
 
-    // Seed random from IC randomness (async, runs after init completes)
-    ic_cdk_timers::set_timer(std::time::Duration::from_secs(0), || {
+    seed_randomness_soon(std::time::Duration::from_secs(0));
+}
+
+/// Whether the canister's random generator has been seeded with raw_rand.
+/// Not yet during init and post_upgrade, nor in the first messages after.
+static mut RANDOMNESS_SEEDED: bool = false;
+
+pub fn randomness_seeded() -> bool {
+    unsafe { RANDOMNESS_SEEDED }
+}
+
+/// Seed the random generators with raw_rand once init or post_upgrade has
+/// finished: a call cannot be made during either. Until then os.urandom,
+/// and what draws from it, raise. A raw_rand that fails is asked again.
+fn seed_randomness_soon(delay: std::time::Duration) {
+    ic_cdk_timers::set_timer(delay, || {
         ic_cdk::spawn(async move {
             let result: ic_cdk::api::call::CallResult<(Vec<u8>,)> =
                 ic_cdk::api::management_canister::main::raw_rand().await;
             match result {
-                Ok((randomness,)) => {
-                    let interpreter = unsafe { crate::INTERPRETER_OPTION.as_mut() }
-                        .expect("SystemError: missing python interpreter");
-                    let seed_code = format!(
-                        "import random; random.seed(int.from_bytes(bytes([{}]), 'big'))",
-                        randomness
-                            .iter()
-                            .map(|b| b.to_string())
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    );
-                    if let Err(e) = interpreter.run_code_string(&seed_code) {
-                        ic_cdk::println!("Warning: failed to seed random: {}", e.to_rust_err_string());
-                    }
+                Ok((randomness,)) => seed_randomness(&randomness),
+                Err(err) => {
+                    ic_cdk::println!("raw_rand failed, asking again in a second: {:?}", err);
+                    seed_randomness_soon(std::time::Duration::from_secs(1));
                 }
-                Err(err) => panic!("{:?}", err),
-            };
+            }
         });
     });
+}
+
+/// Seed the cryptographic generator behind os.urandom (ChaCha, in the WASI
+/// polyfill) with all of `randomness`, and Python's `random` with all of it.
+fn seed_randomness(randomness: &[u8]) {
+    ic_wasi_polyfill::init_seed(randomness);
+    unsafe {
+        RANDOMNESS_SEEDED = true;
+    }
+    let interpreter = unsafe { crate::INTERPRETER_OPTION.as_mut() }
+        .expect("SystemError: missing python interpreter");
+    let seed_code = format!(
+        "import random; random.seed(int.from_bytes(bytes([{}]), 'big'))",
+        randomness.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",")
+    );
+    if let Err(e) = interpreter.run_code_string(&seed_code) {
+        ic_cdk::println!("Warning: failed to seed random: {}", e.to_rust_err_string());
+    }
 }
 
 /// The basilisk Python shim — sets up type aliases, decorators, and Principal class.
