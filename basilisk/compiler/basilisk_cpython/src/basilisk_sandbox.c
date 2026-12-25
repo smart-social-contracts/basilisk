@@ -28,12 +28,15 @@
  *       (counted in the ceval dispatch loop — never wall-clock); when
  *       exhausted the interpreter raises sandbox.BudgetExceeded inside the
  *       sandbox, on every subsequent instruction. budget=0 disables
- *       metering (host-only choice). The main interpreter is never
- *       metered.
+ *       metering of the code's run (host-only choice); the teardown is
+ *       always metered, with a small budget of its own. The main
+ *       interpreter is never metered.
  *
  *   close_subinterpreter(handle: int) -> None
- *       Tears down the subinterpreter and discards its heap. Lifecycle is
- *       fresh-per-call by design; there is deliberately NO pooling/reuse.
+ *       Tears down the subinterpreter: its finalizers run metered and
+ *       cannot call rpc(); frozen objects are unfrozen first, so the
+ *       collector frees them with the rest. Lifecycle is fresh-per-call
+ *       by design; there is deliberately NO pooling/reuse.
  *
  *   call_in_subinterpreter(handle: int, function_name: str,
  *                          kwargs: dict | None = None) -> plain data
@@ -231,14 +234,22 @@ static void sha256_hex(const uint8_t *data, size_t len, char out_hex[65]) {
  * interpreter is never enabled (budget stays 0 there). */
 extern void _PyBasilisk_MeterEnable(PyThreadState *tstate, uint64_t budget,
                                     PyObject *exc_type);
-extern void _PyBasilisk_MeterDisable(PyThreadState *tstate);
 extern uint64_t _PyBasilisk_MeterUsed(PyThreadState *tstate);
+
+/* CPython's own gc.unfreeze(), for one interpreter. */
+extern void _PyGC_Unfreeze(PyInterpreterState *interp);
 
 /* Default per-spawn budget: 10M bytecode instructions. Far above any
  * legitimate extension/rule evaluation, far below what could stall a
  * canister message. Explicit budget=0 disables metering (host's choice,
  * e.g. for trusted rule modules — sandboxed code cannot influence it). */
 #define SANDBOX_DEFAULT_BUDGET 10000000ULL
+
+/* Budget of a sandbox's teardown, whatever its own budget was (0
+ * included): the finalizers, atexit and weakref callbacks that
+ * Py_EndInterpreter runs are sandboxed code too. A teardown that runs no
+ * sandbox hooks uses next to none of it. */
+#define SANDBOX_TEARDOWN_BUDGET 100000ULL
 
 #define PD_MAX_DEPTH 32
 #define PD_MAX_BYTES (4u * 1024u * 1024u)
@@ -565,6 +576,8 @@ typedef struct {
     PyThreadState *main_tstate;
 
     int in_rpc; /* re-entrancy guard */
+    int closing; /* set for the teardown: rpc() refuses from then on */
+    uint64_t budget; /* the spawn's budget; 0 = unmetered */
 } sandbox_handle;
 
 static sandbox_handle sandbox_handles[SANDBOX_MAX_HANDLES];
@@ -810,9 +823,16 @@ static void teardown_handle(sandbox_handle *h, PyThreadState *main_ts) {
     if (PyThreadState_Get() != h->tstate) {
         PyThreadState_Swap(h->tstate);
     }
-    /* Release the meter's exception-type ref (owned by this interpreter)
-     * before finalization. */
-    _PyBasilisk_MeterDisable(h->tstate);
+    /* Finalization runs sandboxed code (__del__, atexit and weakref
+     * callbacks). It cannot call the host, and the meter stays on until
+     * the interpreter is gone, with a budget of its own. The meter's
+     * exception type belongs to this interpreter and is released here, so
+     * a trip during teardown raises RuntimeError. */
+    h->closing = 1;
+    _PyBasilisk_MeterEnable(h->tstate, SANDBOX_TEARDOWN_BUDGET, NULL);
+    /* Frozen objects go back to the collector, so that finalization frees
+     * them with the rest. */
+    _PyGC_Unfreeze(PyThreadState_GetInterpreter(h->tstate));
     Py_XDECREF(h->globals);
     h->globals = NULL;
     Py_EndInterpreter(h->tstate);
@@ -826,8 +846,26 @@ static void teardown_handle(sandbox_handle *h, PyThreadState *main_ts) {
     h->n_allowed_actions = 0;
     h->context_id[0] = '\0';
     h->in_rpc = 0;
+    h->closing = 0;
+    h->budget = 0;
     h->tstate = NULL;
     h->in_use = 0;
+}
+
+/* A sandbox whose budget is gone is reported as such, whatever text its
+ * exception gave: the host recognises a spent sandbox by this text, and
+ * once the budget is gone the exception's own __str__ cannot run. */
+static void report_spent_budget(const sandbox_handle *h, char *text,
+                                size_t len) {
+    if (h->budget == 0 || _PyBasilisk_MeterUsed(h->tstate) <= h->budget) {
+        return;
+    }
+    char spent[64];
+    snprintf(spent, sizeof(spent), "instruction budget (%llu) exhausted",
+             (unsigned long long)h->budget);
+    if (strstr(text, spent) == NULL) {
+        snprintf(text, len, "BudgetExceeded: %s", spent);
+    }
 }
 
 /* --------------------------------------------------------------- */
@@ -864,6 +902,10 @@ static PyObject *sandbox_rpc(PyObject *self, PyObject *args,
     }
     if (h->in_rpc) {
         PyErr_SetString(PyExc_RuntimeError, "rpc: re-entrant call");
+        return NULL;
+    }
+    if (h->closing) {
+        PyErr_SetString(PyExc_RuntimeError, "rpc: the sandbox is closing");
         return NULL;
     }
 
@@ -1090,6 +1132,8 @@ static PyObject *sandbox_spawn(PyObject *self, PyObject *args) {
     h->rpc_handler = rpc_handler; /* owned by MAIN interpreter */
     Py_XINCREF(h->rpc_handler);
     h->in_rpc = 0;
+    h->closing = 0;
+    h->budget = (uint64_t)budget;
 
     /* --- 3. Create the isolated subinterpreter --- */
     PyThreadState *main_ts = PyThreadState_Get();
@@ -1234,6 +1278,7 @@ static PyObject *sandbox_spawn(PyObject *self, PyObject *args) {
                                         globals, globals);
         if (result == NULL) {
             capture_error_text(errbuf, sizeof(errbuf));
+            report_spent_budget(h, errbuf, sizeof(errbuf));
             Py_DECREF(globals);
             teardown_handle(h, main_ts);
             /* Plain-data boundary: only the TEXT of the sandbox error
@@ -1364,6 +1409,7 @@ static PyObject *sandbox_call(PyObject *self, PyObject *args) {
             Py_XDECREF(kw_sub);
             if (result == NULL) {
                 capture_error_text(errtext, sizeof(errtext));
+                report_spent_budget(h, errtext, sizeof(errtext));
                 failed = 1;
             }
             else {

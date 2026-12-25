@@ -33,6 +33,21 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Bytes the process has allocated: through the sanitizer's allocator when
+ * the harness is built with -fsanitize=address, else glibc's counters. */
+#if defined(__SANITIZE_ADDRESS__)
+size_t __sanitizer_get_current_allocated_bytes(void); /* the ASan runtime */
+static size_t heap_in_use(void) {
+    return __sanitizer_get_current_allocated_bytes();
+}
+#else
+#include <malloc.h>
+static size_t heap_in_use(void) {
+    struct mallinfo2 mi = mallinfo2();
+    return mi.uordblks + mi.hblkhd;
+}
+#endif
+
 /* The REAL wasm inittab from cpython_config.c, renamed by host_rename.h so
  * it does not clash with the host archive's own _PyImport_Inittab. Stub
  * PyInit_* functions are static in cpython_config.c, so we reach them the
@@ -1152,6 +1167,99 @@ int main(void) {
         "sys.settrace(None)\n"
         "sys.audit('b5k.any.event')\n"
     ) == 0, "audit hook: the main interpreter keeps every event");
+
+    /* --- Teardown: metered, no host calls, memory returned --- */
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        "calls = []\n"
+        "def handler(context_id, action, kwargs):\n"
+        "    calls.append(kwargs.get('where'))\n"
+        "    return None\n"
+        "src = '''\n"
+        "import atexit\n"
+        "class Late:\n"
+        "    def __del__(self):\n"
+        "        rpc('note', where='__del__')\n"
+        "keep = Late()\n"
+        "atexit.register(lambda: rpc('note', where='atexit'))\n"
+        "'''\n"
+        "h = sb.sha256(src)\n"
+        "sb.approve_hash(h)\n"
+        "sb.close_subinterpreter(\n"
+        "    sb.spawn_subinterpreter(src, h, 'ctx', ('note',), handler))\n"
+        "assert calls == [], calls\n"
+    ) == 0, "teardown: finalizers and atexit callbacks cannot call the host");
+
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        /* Each would run forever unmetered; the teardown budget ends them,
+         * whatever the spawn's own budget (0 included). */
+        "src = '''\n"
+        "import atexit\n"
+        "def spin():\n"
+        "    while True:\n"
+        "        pass\n"
+        "class Late:\n"
+        "    def __del__(self):\n"
+        "        spin()\n"
+        "keep = Late()\n"
+        "atexit.register(spin)\n"
+        "'''\n"
+        "h = sb.sha256(src)\n"
+        "sb.approve_hash(h)\n"
+        "for budget in (50000, 0):\n"
+        "    sb.close_subinterpreter(\n"
+        "        sb.spawn_subinterpreter(src, h, '', (), None, budget))\n"
+    ) == 0, "teardown: the meter stays on until the interpreter is gone");
+
+    {
+        size_t before = heap_in_use();
+        int ok = run(
+            "import _basilisk_sandbox as sb\n"
+            /* A cycle the collector alone frees, then frozen. */
+            "src = '''\n"
+            "import gc\n"
+            "blob = [bytearray(64 * 1024 * 1024)]\n"
+            "blob.append(blob)\n"
+            "del blob\n"
+            "gc.freeze()\n"
+            "'''\n"
+            "h = sb.sha256(src)\n"
+            "sb.approve_hash(h)\n"
+            "sb.close_subinterpreter(sb.spawn_subinterpreter(src, h))\n"
+        ) == 0;
+        size_t after = heap_in_use();
+        if (ok && after > before + 16 * 1024 * 1024) {
+            printf("  %zu bytes still allocated after close\n",
+                   after - before);
+            ok = 0;
+        }
+        CHECK(ok, "teardown: frozen objects are freed with the sandbox");
+    }
+
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        /* The exception's own __str__ spends the budget while the error
+         * text is taken: the call is still reported as spent. */
+        "src = '''\n"
+        "class Loud(Exception):\n"
+        "    def __str__(self):\n"
+        "        while True:\n"
+        "            pass\n"
+        "def spend():\n"
+        "    raise Loud()\n"
+        "'''\n"
+        "h = sb.sha256(src)\n"
+        "sb.approve_hash(h)\n"
+        "hd = sb.spawn_subinterpreter(src, h, '', (), None, 50000)\n"
+        "try:\n"
+        "    sb.call_in_subinterpreter(hd, 'spend')\n"
+        "    raise AssertionError('the spent call returned')\n"
+        "except RuntimeError as e:\n"
+        "    assert 'instruction budget (50000) exhausted' in str(e), e\n"
+        "sb.close_subinterpreter(hd)\n"
+    ) == 0, "metering: a spent sandbox is reported as spent, whatever "
+            "its exception says");
 
 
     Py_Finalize();

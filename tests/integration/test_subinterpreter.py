@@ -150,7 +150,7 @@ def test_sandbox_hardening(canister):
     """What the sandbox refuses at its edges: only exact plain types cross
     the boundary; only plain functions are entry points; the sandbox
     module exists in the main interpreter only; no files; only allowed
-    audit events."""
+    audit events; a metered teardown that cannot call the host."""
     raw = call_canister(
         canister, "test_sandbox_hardening", example_dir=EXAMPLE_DIR
     )
@@ -168,6 +168,8 @@ def test_sandbox_hardening(canister):
         "PASS code.replace refused in a sandbox",
         "PASS marshal.loads refused in a sandbox",
         "PASS frozen imports and exec(compile()) work in a sandbox",
+        "PASS teardown is metered and cannot call the host",
+        "PASS a spent sandbox is reported as spent",
     ):
         assert needle in raw, f"missing/failed: {raw}"
 

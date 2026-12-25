@@ -905,6 +905,39 @@ def test_sandbox_hardening() -> Vec[str]:
     results.append("PASS frozen imports and exec(compile()) work in a sandbox"
                    if err is None else f"FAIL allowed events: {err}")
 
+    calls = []
+
+    def note(context_id, action, kwargs):
+        calls.append(kwargs.get("where"))
+        return None
+
+    hd = _spawn_with("import atexit\n"
+                     "atexit.register(lambda: rpc('note', where='atexit'))\n"
+                     "def spin():\n"
+                     "    while True:\n"
+                     "        pass\n"
+                     "atexit.register(spin)\n",
+                     ("note",), note)
+    sb.close_subinterpreter(hd)
+    results.append("PASS teardown is metered and cannot call the host"
+                   if calls == [] else f"FAIL teardown called the host: {calls}")
+
+    src = ("class Loud(Exception):\n"
+           "    def __str__(self):\n"
+           "        while True:\n"
+           "            pass\n"
+           "def spend():\n"
+           "    raise Loud()\n")
+    h = sb.sha256(src)
+    sb.approve_hash(h)
+    hd = sb.spawn_subinterpreter(src, h, "", (), None, 50000)
+    try:
+        _refused(results, "a spent sandbox is reported as spent",
+                 lambda: sb.call_in_subinterpreter(hd, "spend"),
+                 "instruction budget (50000) exhausted")
+    finally:
+        sb.close_subinterpreter(hd)
+
     return results
 
 
