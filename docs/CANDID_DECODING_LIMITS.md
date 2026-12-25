@@ -14,6 +14,7 @@ make the canister do much more work than its size suggests. The code is
 | Types in the message's type table | 1,000 | A realm canister, our largest, has 284. |
 | Size of the type table | 64 KiB | |
 | One nat or int | 2,048 bytes on the wire | candid decodes these in time that grows with the square of their length; 2,048 bytes hold more than the 4,300 digits Python makes an int from. |
+| Nats and ints longer than 64 bytes, together | 64 KiB per message | Without it, 970 nats of 2,041 bytes in a 2 MB message cost 33 B instructions; 32 of them cost 1.1 B. Balances, amounts and indexes are under 20 bytes. |
 
 "Units" are candid's own cost units (`DecoderConfig::set_skipping_quota`): about one per byte of text or blob, 4 per
 element of a `vec bool`, 7 or more per record field, and 4 per element of a `vec null`, whose elements take no bytes
@@ -29,7 +30,7 @@ at all.
 
 The messages read "Decoding cost exceeds the limit", "Candid value nests deeper than 256 levels", "Candid message has
 N types, more than 1000", "Candid type table is larger than 65536 bytes" or "Candid nat or int is longer than 2048
-bytes".
+bytes" or "Candid nats and ints longer than 64 bytes take more than 65536 bytes together".
 
 A nat or int of up to 2,048 bytes still has to fit Python's limit of 4,300 decimal digits (`sys.int_info`), as it did
 before 0.15.2: the largest 4,300-digit number takes 2,041 bytes, and one of 2,048 bytes can have 4,315 digits, which

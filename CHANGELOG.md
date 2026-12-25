@@ -33,6 +33,9 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
   before candid decodes it, which takes time that grows with the square of its length (a single nat of 100 KB ran a
   method to the instruction limit); 2,048 bytes hold more than the 4,300 digits Python makes an int from, so nothing
   that worked is refused.
+- The nats and ints of a message that are longer than 64 bytes may take 64 KiB together; a message of 970 nats of
+  4,300 digits cost 33 B instructions, now refused, while 32 of them pass (1.1 B). Balances and indexes are far
+  shorter and are not affected.
 - `canister_balance128`, `msg_cycles_available128`, `msg_cycles_refunded128` and `msg_cycles_accept128` return their
   full 128-bit value; they were cut to 64 bits, and `msg_cycles_accept128` took at most 2^64 - 1.
 - The lookups built from a canister's type definitions are built at the end of `init` and `post_upgrade`. Built on

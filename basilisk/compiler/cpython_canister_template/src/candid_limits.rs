@@ -24,6 +24,11 @@ const MAX_TYPE_TABLE_BYTES: usize = 64 * 1024;
 /// the square of their length, while its quota counts them once. 2,048
 /// bytes hold more than the 4,300 digits Python makes an int from.
 const MAX_INTEGER_BYTES: usize = 2_048;
+/// Bytes of all the long nats and ints of a message together: a message
+/// of numbers of 2,048 bytes each would otherwise cost 33 B instructions.
+/// Balances, amounts and indexes are far shorter than LONG_INTEGER_BYTES.
+const MAX_LONG_INTEGER_BYTES: usize = 64 * 1024;
+const LONG_INTEGER_BYTES: usize = 64;
 
 /// The work a message of `message_len` bytes may ask for, in candid's cost
 /// units.
@@ -95,8 +100,7 @@ fn check_shape(bytes: &[u8]) -> Result<(), String> {
         return Ok(());
     }
     let walk = Walk { zero_size: zero_size_entries(&table), table };
-    // Values left to visit; candid charges at least one unit per value.
-    let mut budget = quota(bytes.len());
+    let mut budget = Budget { values: quota(bytes.len()), long_integer_bytes: MAX_LONG_INTEGER_BYTES };
     for t in arg_types {
         walk.value(&mut input, t, 0, &mut budget)?;
     }
@@ -289,6 +293,14 @@ struct Walk {
     zero_size: Vec<bool>,
 }
 
+/// What a message's values may still take.
+struct Budget {
+    /// Values to visit; candid charges at least one unit per value.
+    values: usize,
+    /// Bytes of nats and ints longer than LONG_INTEGER_BYTES.
+    long_integer_bytes: usize,
+}
+
 impl Walk {
     fn is_zero_size(&self, t: TypeRef) -> bool {
         match t {
@@ -298,16 +310,16 @@ impl Walk {
         }
     }
 
-    fn value(&self, input: &mut Input, t: TypeRef, depth: usize, budget: &mut usize) -> Result<(), String> {
+    fn value(&self, input: &mut Input, t: TypeRef, depth: usize, budget: &mut Budget) -> Result<(), String> {
         if depth > MAX_DEPTH {
             return Err(over_limit(format!("Candid value nests deeper than {} levels", MAX_DEPTH)));
         }
-        if *budget == 0 {
+        if budget.values == 0 {
             return Err(over_limit("Decoding cost exceeds the limit".to_string()));
         }
-        *budget -= 1;
+        budget.values -= 1;
         if t < 0 {
-            return primitive(input, t);
+            return primitive(input, t, budget);
         }
         match &self.table[t as usize] {
             Entry::Opt(inner) => {
@@ -365,20 +377,31 @@ impl Walk {
     }
 }
 
-fn primitive(input: &mut Input, t: TypeRef) -> Result<(), String> {
+fn primitive(input: &mut Input, t: TypeRef, budget: &mut Budget) -> Result<(), String> {
     let size = match t {
         NULL | RESERVED => 0,
         -2 | NAT8 | -9 => 1,   // bool, nat8, int8
         -6 | -10 => 2,         // nat16, int16
         -7 | -11 | -13 => 4,   // nat32, int32, float32
         -8 | -12 | -14 => 8,   // nat64, int64, float64
-        NAT | INT => return input.skip_leb(MAX_INTEGER_BYTES),
+        NAT | INT => return integer(input, budget),
         -15 => input.length()?, // text
         PRINCIPAL => return principal(input),
         EMPTY => return Err("a value of type empty".to_string()),
         _ => return Err(format!("unknown Candid type opcode {}", t)),
     };
     input.take(size).map(|_| ())
+}
+
+/// A nat or int, within MAX_INTEGER_BYTES and the message's budget for long ones.
+fn integer(input: &mut Input, budget: &mut Budget) -> Result<(), String> {
+    let len = input.skip_leb(MAX_INTEGER_BYTES)?;
+    if len > LONG_INTEGER_BYTES {
+        budget.long_integer_bytes = budget.long_integer_bytes.checked_sub(len).ok_or_else(|| {
+            over_limit(format!("Candid nats and ints longer than {} bytes take more than {} bytes together", LONG_INTEGER_BYTES, MAX_LONG_INTEGER_BYTES))
+        })?;
+    }
+    Ok(())
 }
 
 fn principal(input: &mut Input) -> Result<(), String> {
@@ -449,11 +472,11 @@ impl<'a> Input<'a> {
         usize::try_from(self.leb()?).map_err(|_| "length out of range".to_string())
     }
 
-    /// A nat or int of at most `max_bytes` bytes.
-    fn skip_leb(&mut self, max_bytes: usize) -> Result<(), String> {
-        for _ in 0..max_bytes {
+    /// A nat or int of at most `max_bytes` bytes; returns its length.
+    fn skip_leb(&mut self, max_bytes: usize) -> Result<usize, String> {
+        for len in 1..=max_bytes {
             if self.byte()? & 0x80 == 0 {
-                return Ok(());
+                return Ok(len);
             }
         }
         Err(over_limit(format!("Candid nat or int is longer than {} bytes", max_bytes)))

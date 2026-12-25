@@ -13,6 +13,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import time
 
 import pytest
@@ -450,6 +451,25 @@ def call_canister_expect_trap(canister_id, method, args=None, *, example_dir=Non
         )
 
     return result.stderr.strip()
+
+
+def call_canister_bytes(canister_id, method, payload, *, example_dir=None):
+    """Call a canister method with a Candid message given as bytes, for messages
+    too large for a command-line argument. Returns (succeeded, output)."""
+    info = _CANDID_MAP.get(canister_id)
+    target = info["name"] if info else canister_id
+    cwd = (info["example_dir"] if info else None) or example_dir or EXAMPLES_DIR
+    with tempfile.NamedTemporaryFile(suffix=".bin") as args_file:
+        args_file.write(payload)
+        args_file.flush()
+        result = subprocess.run(
+            ["icp", "canister", "call", target, method, "--args-file", args_file.name, "--args-format", "bin"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    return result.returncode == 0, (result.stdout if result.returncode == 0 else result.stderr).strip()
 
 
 # ---------------------------------------------------------------------------

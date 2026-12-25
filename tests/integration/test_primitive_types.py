@@ -1,7 +1,7 @@
 """Integration tests for tests/fixtures/primitive_types — all Candid primitive types."""
 
 import pytest
-from .conftest import deploy_example, call_canister, call_canister_expect_trap, parse_candid_text, EXAMPLES_DIR
+from .conftest import deploy_example, call_canister, call_canister_bytes, call_canister_expect_trap, parse_candid_text, EXAMPLES_DIR
 import os
 import math
 
@@ -183,3 +183,20 @@ def test_a_nat_longer_than_2048_bytes_is_refused(canister):
     digits = "9" * 4400  # 2,089 bytes on the wire
     err = call_canister_expect_trap(canister, "print_nat", f"({digits} : nat)", example_dir=EXAMPLE_DIR)
     assert "longer than 2048 bytes" in err
+
+
+def vec_of_long_nats(count):
+    """A Candid vec nat of `count` nats of 2,041 bytes each (4,300 digits or fewer)."""
+    long_nat = b"\xff" * 2040 + b"\x01"
+    return b"DIDL\x01\x6d\x7d\x01\x00" + bytes([count]) + long_nat * count
+
+
+def test_long_nats_within_their_shared_budget_pass(canister):
+    ok, out = call_canister_bytes(canister, "count_nats", vec_of_long_nats(32), example_dir=EXAMPLE_DIR)
+    assert ok and parse_candid_text(out) == 32
+
+
+def test_long_nats_beyond_their_shared_budget_are_refused(canister):
+    # 33 such nats take 67,353 bytes together, more than 64 KiB.
+    ok, out = call_canister_bytes(canister, "count_nats", vec_of_long_nats(33), example_dir=EXAMPLE_DIR)
+    assert not ok and "more than 65536 bytes together" in out

@@ -241,3 +241,8 @@ def nat8_from_nat16(n: nat16) -> nat8:
 @query
 def count_nulls(nulls: Vec[null]) -> nat32:
     return len(nulls)
+
+
+@query
+def count_nats(nats: Vec[nat]) -> nat32:
+    return len(nats)
