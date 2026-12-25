@@ -217,8 +217,10 @@ static void sha256_hex(const uint8_t *data, size_t len, char out_hex[65]) {
 /* str, list/tuple (both decode as list), dict with str keys — the     */
 /* exact built-in types only. A subclass would run Python code of the  */
 /* interpreter that owns it (__len__, __getitem__, __index__, ...)     */
-/* while it is being encoded; with exact types no Python code runs in  */
-/* the encoder, so a container cannot change while it is read.         */
+/* while it is being encoded, and so would the codec error handler for */
+/* a str that holds a lone surrogate, which is refused first. So no    */
+/* Python code runs in the encoder, and a container cannot change      */
+/* while it is read.                                                   */
 /* Everything else is rejected with the TYPE NAME only — never repr(), */
 /* which could leak host data into the sandbox.                        */
 /* ------------------------------------------------------------------ */
@@ -285,6 +287,25 @@ static void pd_end_container(pd_buf *b, size_t count_at, uint32_t count) {
 
 static int pd_encode(PyObject *obj, pd_buf *b, char *err, size_t errlen,
                      int depth);
+
+/* Whether a str holds a lone surrogate. Such a str cannot be encoded as
+ * UTF-8, and the encoder would look up the "strict" error handler in the
+ * active interpreter's codec registry, where sandboxed code can register
+ * a function of its own under that name. */
+static int pd_has_surrogate(PyObject *s) {
+    int kind = PyUnicode_KIND(s);
+    if (kind == PyUnicode_1BYTE_KIND) {
+        return 0; /* Latin-1: no surrogates */
+    }
+    const void *data = PyUnicode_DATA(s);
+    Py_ssize_t n = PyUnicode_GET_LENGTH(s);
+    for (Py_ssize_t i = 0; i < n; i++) {
+        if (Py_UNICODE_IS_SURROGATE(PyUnicode_READ(kind, data, i))) {
+            return 1;
+        }
+    }
+    return 0;
+}
 
 static int pd_encode_nomem(char *err, size_t errlen) {
     snprintf(err, errlen, "plain-data buffer limit exceeded (%u bytes)",
@@ -385,7 +406,8 @@ static int pd_encode(PyObject *obj, pd_buf *b, char *err, size_t errlen,
     }
     if (PyUnicode_CheckExact(obj)) {
         Py_ssize_t n = 0;
-        const char *s = PyUnicode_AsUTF8AndSize(obj, &n);
+        const char *s = pd_has_surrogate(obj)
+                            ? NULL : PyUnicode_AsUTF8AndSize(obj, &n);
         if (s == NULL) {
             PyErr_Clear();
             snprintf(err, errlen, "string is not encodable as UTF-8");
@@ -610,7 +632,10 @@ static PyInterpreterConfig sandbox_interp_config(void) {
 
 /* Capture the current (sub)interpreter's pending exception as text into
  * buf. Must be called with the failing interpreter active. Clears the
- * error. */
+ * error. In a sandbox this runs sandboxed code: the exception's __str__,
+ * a metaclass's __name__, and the codec error handler for a text that
+ * holds a lone surrogate. It runs with the sandbox active and its meter
+ * on, as all sandboxed code does; only the text it yields crosses. */
 static void capture_error_text(char *buf, size_t buflen) {
     PyObject *exc = PyErr_GetRaisedException();
     buf[0] = '\0';
@@ -620,10 +645,16 @@ static void capture_error_text(char *buf, size_t buflen) {
     }
     {
         PyObject *s = PyObject_Str(exc);
+        const char *msg = s ? PyUnicode_AsUTF8(s) : NULL;
+        if (msg == NULL) {
+            PyErr_Clear();
+        }
         PyObject *tname = PyObject_GetAttrString((PyObject *)Py_TYPE(exc),
                                                  "__name__");
-        const char *msg = s ? PyUnicode_AsUTF8(s) : NULL;
         const char *name = tname ? PyUnicode_AsUTF8(tname) : NULL;
+        if (name == NULL) {
+            PyErr_Clear();
+        }
         snprintf(buf, buflen, "%s: %s",
                  name ? name : "Exception",
                  msg ? msg : "<unprintable>");
@@ -697,6 +728,9 @@ static PyObject *sandbox_rpc(PyObject *self, PyObject *args,
         return NULL;
     }
 
+    /* Parsing the action can run the sandbox's codec error handler (a str
+     * with a lone surrogate); that is sandboxed code, metered, and the
+     * action must still match an allowed one exactly. */
     const char *action;
     if (!PyArg_ParseTuple(args, "s:rpc", &action)) {
         return NULL;
@@ -1145,7 +1179,8 @@ static PyObject *sandbox_call(PyObject *self, PyObject *args) {
          * sandboxed code that runs in the call can remove the name from its
          * globals. Only plain Python functions are entry points, so no C
          * callable that relies on its caller to keep its owner alive is
-         * ever called from here. */
+         * ever called from here. The lookup itself can run a key's __eq__:
+         * sandboxed code, metered like the call. */
         PyObject *func = NULL;
         if (PyDict_GetItemStringRef(h->globals, func_name, &func) < 0) {
             PyErr_Clear();
@@ -1192,6 +1227,13 @@ static PyObject *sandbox_call(PyObject *self, PyObject *args) {
     const uint8_t *p = resp.buf;
     PyObject *out = pd_decode(&p, resp.buf + resp.len, 0);
     free(resp.buf);
+    if (out == NULL) {
+        /* As text, like every other failure of a sandboxed call. */
+        capture_error_text(errtext, sizeof(errtext));
+        PyErr_Format(PyExc_RuntimeError,
+                     "sandboxed call result could not be decoded: %s",
+                     errtext);
+    }
     return out;
 }
 

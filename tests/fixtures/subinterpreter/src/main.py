@@ -830,6 +830,15 @@ def test_sandbox_hardening() -> Vec[str]:
     finally:
         sb.close_subinterpreter(hd)
 
+    hd = _spawn_with("def get():\n"
+                     "    return [chr(0xD800)]\n")
+    try:
+        _refused(results, "a lone surrogate does not cross the boundary",
+                 lambda: sb.call_in_subinterpreter(hd, "get"),
+                 "not encodable as UTF-8")
+    finally:
+        sb.close_subinterpreter(hd)
+
     hd = _spawn_with("bound = [3, 1, 2].sort\n")
     try:
         _refused(results, "a bound method is not an entry point",

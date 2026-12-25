@@ -156,6 +156,7 @@ def test_sandbox_hardening(canister):
     _assert_all_pass(raw, "sandbox hardening")
     for needle in (
         "PASS a list subclass does not cross the boundary",
+        "PASS a lone surrogate does not cross the boundary",
         "PASS a bound method is not an entry point",
         "PASS _imp.create_builtin cannot create the sandbox module",
     ):
