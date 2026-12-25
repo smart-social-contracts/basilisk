@@ -1168,6 +1168,37 @@ int main(void) {
         "sys.audit('b5k.any.event')\n"
     ) == 0, "audit hook: the main interpreter keeps every event");
 
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        /* Reloading sys or builtins (possible once the multi-interpreter
+         * check is lifted) brings back nothing spawn removed and resets
+         * nothing it set. */
+        "src = '''\n"
+        "import _imp\n"
+        "class Spec:\n"
+        "    def __init__(self, name):\n"
+        "        self.name = name\n"
+        "_imp._override_multi_interp_extensions_check(-1)\n"
+        "for name in ('sys', 'builtins'):\n"
+        "    _imp.create_builtin(Spec(name))\n"
+        "import sys\n"
+        "for name in ('_debugmallocstats', 'getallocatedblocks',\n"
+        "             'activate_stack_trampoline'):\n"
+        "    assert not hasattr(sys, name), name + ' is back'\n"
+        "assert sys.path == [], sys.path\n"
+        "assert sys.stdout is None and sys.__stderr__ is None\n"
+        "assert callable(rpc)\n"
+        "try:\n"
+        "    open('/dev/null')\n"
+        "    raise AssertionError('a file was opened')\n"
+        "except PermissionError:\n"
+        "    pass\n"
+        "'''\n"
+        "h = sb.sha256(src)\n"
+        "sb.approve_hash(h)\n"
+        "sb.close_subinterpreter(sb.spawn_subinterpreter(src, h))\n"
+    ) == 0, "audit hook: a reload of sys or builtins undoes nothing spawn did");
+
     /* --- Teardown: metered, no host calls, memory returned --- */
     CHECK(run(
         "import _basilisk_sandbox as sb\n"

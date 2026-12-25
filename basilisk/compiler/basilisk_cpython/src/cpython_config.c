@@ -704,10 +704,12 @@ const char *_PyImport_DynLoadFiletab[] = { NULL };
  * _imp.create_builtin(), so a module whose functions must not work in a
  * sandbox has to refuse there itself; removing an attribute is not enough.
  * _imp._override_multi_interp_extensions_check() lets a sandbox switch off
- * check_multi_interp_extensions for itself; that opens nothing while every
- * entry here is multi-phase. _basilisk_ic and the Cedar module are not in
- * this table: the host creates them in the main interpreter's sys.modules
- * only, so no sandbox can create them.
+ * check_multi_interp_extensions for itself; that opens no entry here, as
+ * every one is multi-phase, but it lets a sandbox reload the core modules
+ * sys and builtins (basilisk_sandbox.c keeps that harmless; see
+ * remove_unaudited_sys_functions). _basilisk_ic and the Cedar module are
+ * not in this table: the host creates them in the main interpreter's
+ * sys.modules only, so no sandbox can create them.
  *
  *   posix        needed when any interpreter is created (importlib's
  *                bootstrap imports it); every function that reaches the

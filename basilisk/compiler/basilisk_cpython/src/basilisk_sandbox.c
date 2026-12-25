@@ -1022,6 +1022,76 @@ static int require_main(void) {
     return -1;
 }
 
+/* CPython keeps a copy of the sys module's first dict, and
+ * _imp.create_builtin() of "sys" writes that copy back into sys (a sandbox
+ * can lift the check that otherwise refuses this reload). The copy is the
+ * one dict besides sys.__dict__ that holds sys's own function objects, so
+ * it is found by one of them. */
+typedef struct {
+    PyObject *sysdict; /* sys.__dict__ */
+    PyObject *key;     /* "exit" */
+    PyObject *marker;  /* sys.exit, in both dicts */
+    PyObject *copy;    /* the copy, once found (strong reference) */
+} sys_copy_search;
+
+static int find_sys_copy(PyObject *obj, void *arg) {
+    sys_copy_search *s = arg;
+    if (obj == s->sysdict || !PyDict_CheckExact(obj)) {
+        return 1; /* go on */
+    }
+    PyObject *value = PyDict_GetItemWithError(obj, s->key);
+    if (value == NULL) {
+        PyErr_Clear();
+        return 1;
+    }
+    if (value != s->marker) {
+        return 1;
+    }
+    s->copy = Py_NewRef(obj);
+    return 0; /* found: stop */
+}
+
+/* sys functions that reach past the interpreter without an audit event:
+ * allocator statistics written straight to the C stderr, a block count
+ * summed over all interpreters, and the runtime-wide perf trampoline
+ * (absent on WASI). They leave both sys and CPython's copy of its dict,
+ * so that no reload of sys brings them back. Runs before any sandboxed
+ * code, with the new interpreter active. */
+static int remove_unaudited_sys_functions(void) {
+    static const char *const names[] = {
+        "_debugmallocstats", "getallocatedblocks",
+        "activate_stack_trampoline", "deactivate_stack_trampoline",
+        "is_stack_trampoline_active", NULL};
+    PyObject *sysmod = PyImport_ImportModule("sys");
+    if (sysmod == NULL) {
+        return -1;
+    }
+    sys_copy_search s = {PyModule_GetDict(sysmod),
+                         PyUnicode_InternFromString("exit"),
+                         PySys_GetObject("exit"), NULL};
+    if (s.key != NULL && s.marker != NULL) {
+        PyUnstable_GC_VisitObjects(find_sys_copy, &s);
+    }
+    int rc = 0;
+    if (s.copy == NULL) {
+        if (!PyErr_Occurred()) {
+            PyErr_SetString(PyExc_RuntimeError,
+                            "the copy of sys's dict was not found");
+        }
+        rc = -1;
+    }
+    for (int i = 0; rc == 0 && names[i] != NULL; i++) {
+        if (PyDict_PopString(s.sysdict, names[i], NULL) < 0 ||
+            PyDict_PopString(s.copy, names[i], NULL) < 0) {
+            rc = -1;
+        }
+    }
+    Py_XDECREF(s.copy);
+    Py_XDECREF(s.key);
+    Py_DECREF(sysmod);
+    return rc;
+}
+
 static PyObject *sandbox_spawn(PyObject *self, PyObject *args) {
     if (require_main() != 0) {
         return NULL;
@@ -1177,19 +1247,8 @@ static PyObject *sandbox_spawn(PyObject *self, PyObject *args) {
         for (int i = 0; rc == 0 && streams[i] != NULL; i++) {
             rc = PySys_SetObject(streams[i], Py_None);
         }
-        /* sys functions that reach past the interpreter without an audit
-         * event: allocator statistics written straight to the C stderr, a
-         * block count summed over all interpreters, and the runtime-wide
-         * perf trampoline (absent on WASI). sys cannot be created afresh,
-         * so removing them is enough. */
-        static const char *const unaudited[] = {
-            "_debugmallocstats", "getallocatedblocks",
-            "activate_stack_trampoline", "deactivate_stack_trampoline",
-            "is_stack_trampoline_active", NULL};
-        for (int i = 0; rc == 0 && unaudited[i] != NULL; i++) {
-            if (PySys_GetObject(unaudited[i]) != NULL) {
-                rc = PySys_SetObject(unaudited[i], NULL);
-            }
+        if (rc == 0) {
+            rc = remove_unaudited_sys_functions();
         }
         if (rc != 0) {
             capture_error_text(errbuf, sizeof(errbuf));

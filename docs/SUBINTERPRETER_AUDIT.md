@@ -944,16 +944,16 @@ interpreter's objects, or touches them in a way CPython does not check.
 | Function | Reach | What stops it |
 |---|---|---|
 | `sys._current_frames()`, `sys._current_exceptions()` | frames / exceptions of every interpreter, the host's included | audit hook (not on the allow list) |
-| `sys._debugmallocstats()` | writes allocator statistics to the C stderr (fd 2), no audit event | removed from the sandbox's `sys` at spawn |
-| `sys.getallocatedblocks()` | a block count summed over all interpreters, no audit event | removed from the sandbox's `sys` at spawn |
-| `sys.activate_stack_trampoline()`, `deactivate_stack_trampoline()`, `is_stack_trampoline_active()` | the runtime-wide perf trampoline (compiled out on WASI), no audit event | removed from the sandbox's `sys` at spawn |
+| `sys._debugmallocstats()` | writes allocator statistics to the C stderr (fd 2), no audit event | removed at spawn from the sandbox's `sys` and from CPython's copy of its dict (see `_imp` below) |
+| `sys.getallocatedblocks()` | a block count summed over all interpreters, no audit event | removed at spawn from the sandbox's `sys` and from the copy |
+| `sys.activate_stack_trampoline()`, `deactivate_stack_trampoline()`, `is_stack_trampoline_active()` | the runtime-wide perf trampoline (compiled out on WASI), no audit event | removed at spawn from the sandbox's `sys` and from the copy |
 | `sys.settrace()`, `sys.setprofile()`, `sys._settraceallthreads()`, `sys._setprofileallthreads()`, `sys.monitoring.register_callback()` | the sandbox's own threads; a trace function may set `f_lineno` | audit hook |
 | `sys.addaudithook()`, `sys.audit()` | the sandbox's own Python hooks | audit hook |
 | `sys._getframe()`, `sys._getframemodulename()` | the sandbox's own frames | allowed |
 | `sys.setrecursionlimit()`, `set_int_max_str_digits()`, `setswitchinterval()`, `_clear_type_cache()`, `_clear_internal_caches()`, `intern()` | the sandbox's own interpreter (per-interpreter state in 3.13; the switch interval is its own GIL's) | nothing needed |
 | `sys.is_finalizing()` | reads one runtime flag | nothing needed |
 | `_imp.create_builtin()`, `exec_builtin()` | fresh instances of inittab modules; the runtime-wide extension cache is used only for single-phase modules, of which the inittab has none | `_basilisk_sandbox` refuses in its create slot and in each function |
-| `_imp._override_multi_interp_extensions_check()` | switches off `check_multi_interp_extensions` for the sandbox itself, no audit event | opens nothing while every inittab module is multi-phase; not removable (a fresh `_imp` comes from `create_builtin`), so documented here |
+| `_imp._override_multi_interp_extensions_check()` | switches off `check_multi_interp_extensions` for the sandbox itself, no audit event. Every inittab module is multi-phase, so it opens none of those; but it lets `_imp.create_builtin()` reload the single-phase core modules `sys` and `builtins`, which writes CPython's copy of their first dict back into them | not removable (a fresh `_imp` comes from `create_builtin`). Spawn removes its names from the copy of `sys`'s dict too, and the copies hold nothing else spawn sets (`path`, the streams, `rpc`), so a reload undoes nothing |
 | `_imp._override_frozen_modules_for_tests()` | whether the sandbox itself uses frozen modules | nothing needed (with `sys.path == []` it can only make imports fail) |
 | `_imp.get_frozen_object()`, `init_frozen()`, `find_frozen()`, `is_frozen()`, `_frozen_module_names()` | the read-only frozen tables of the image | `marshal.loads` allow-list rule for unmarshalling |
 | `_imp.create_dynamic()`, `exec_dynamic()` | loading a shared library | absent on WASI (no dynamic loading) |
