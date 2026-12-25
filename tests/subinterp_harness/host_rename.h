@@ -30,6 +30,11 @@
 #define PyInit__struct b5k_dummy_PyInit__struct
 #define PyInit__json b5k_dummy_PyInit__json
 
+/* cpython_config.c defines an empty shared-library suffix table (WASI has
+ * no dynamic loading); the host archive's dynload_shlib.o has the real
+ * one. */
+#define _PyImport_DynLoadFiletab b5k__PyImport_DynLoadFiletab
+
 /* C-level stubs that duplicate real host libpython symbols. */
 #define PyOS_FSPath b5k_PyOS_FSPath
 #define _PySignal_Init b5k__PySignal_Init
