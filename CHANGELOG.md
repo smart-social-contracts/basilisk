@@ -78,6 +78,10 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
   the plain name of a function (`guard=auth.only_owner`, `guard=require("admin")`), decorator arguments passed with
   `**`, and any guard on `@init`, `@post_upgrade`, `@pre_upgrade`, `@heartbeat` or `@inspect_message`. Such a guard
   was left out without a word, and the method or hook ran for every caller. `guard=None` still means no guard.
+- In a project of several canisters under one `src/`, a canister's methods and hooks (their kind, guard, arguments
+  and result) come from its own directory alone; the other canisters' files only resolve types. A method defined
+  inside an `if`, `try` or `with` block could take its metadata from another canister's method of the same name,
+  without its guard. One name defined twice in a canister with a different guard or kind stops the build.
 
 ### Fixed
 

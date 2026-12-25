@@ -46,6 +46,75 @@ def build_wasm_binary_or_exit(
     build_with_template(paths, canister_name, cargo_env, verbose)
 
 
+def entry_canister_metadata(py_entry_file: str, python_source: str):
+    """The methods, type definitions and lifecycle hooks of the canister whose
+    entry file is py_entry_file. Raises GuardError for a guard it cannot run.
+
+    For multi-file / multi-canister projects:
+      - Methods and lifecycle hooks come from the entry file's directory alone,
+        so no other canister's definition of a name can stand in for this one's.
+      - Their types are resolved against the full src/ tree, so cross-canister
+        types (e.g. AccountArgs from canister2/types.py) are in the registry.
+    """
+    from basilisk.wasm_manipulator import extract_methods_from_python
+
+    user_src_dir = os.path.dirname(py_entry_file) if py_entry_file else ""
+    if user_src_dir and os.path.isdir(user_src_dir):
+        # Determine entry dir method names (for filtering)
+        entry_dir_sources = []
+        for root, _dirs, files in os.walk(user_src_dir):
+            for fname in sorted(files):
+                if fname.endswith(".py"):
+                    with open(os.path.join(root, fname), "r") as f:
+                        entry_dir_sources.append(f.read())
+        entry_raw = "\n".join(entry_dir_sources)
+        entry_methods, entry_type_defs, entry_lifecycle = extract_methods_from_python(entry_raw)
+        entry_method_names = {m["name"] for m in entry_methods}
+        entry_lifecycle_keys = set(entry_lifecycle.keys())
+
+        # Find the src/ root for the full tree extraction
+        entry_parts = os.path.normpath(py_entry_file).split(os.sep)
+        src_root = user_src_dir  # default: just use entry dir
+        if "src" in entry_parts:
+            src_idx = entry_parts.index("src")
+            candidate = os.sep.join(entry_parts[: src_idx + 1])
+            if os.path.isdir(candidate):
+                src_root = candidate
+
+        # The full src/ tree, entry dir sources first, resolves the types.
+        norm_entry_dir = os.path.normpath(user_src_dir)
+        all_sources = list(entry_dir_sources)  # entry dir first
+        for root, _dirs, files in os.walk(src_root):
+            if os.path.normpath(root).startswith(norm_entry_dir):
+                continue  # already included from entry dir
+            for fname in sorted(files):
+                if fname.endswith(".py"):
+                    with open(os.path.join(root, fname), "r") as f:
+                        all_sources.append(f.read())
+        all_raw = "\n".join(all_sources)
+        # Methods and hooks come from the entry directory's sources alone; the
+        # whole tree only resolves their types. Guards were checked above.
+        entry_typed_methods, type_defs, _ = extract_methods_from_python(
+            entry_raw, check_guards=False, type_source=all_raw
+        )
+
+        # Deduplicate by name (a name defined twice in the entry directory
+        # with the same guard and kind; different ones stopped the build)
+        methods = []
+        seen_names = set()
+        for m in entry_typed_methods:
+            if m["name"] in entry_method_names and m["name"] not in seen_names:
+                methods.append(m)
+                seen_names.add(m["name"])
+        lifecycle = {k: entry_lifecycle[k] for k in entry_lifecycle_keys}
+        # Override type_defs with entry-dir types to avoid name collisions
+        # (e.g. StatusRecord defined differently in multiple canisters)
+        type_defs.update(entry_type_defs)
+    else:
+        methods, type_defs, lifecycle = extract_methods_from_python(python_source)
+    return methods, type_defs, lifecycle
+
+
 def _exit_for_guards(error: Exception):
     print(red("\n💣 Basilisk error: a guard the canister cannot run"))
     print(error)
@@ -95,72 +164,10 @@ def build_with_template(
     # and runs before the basilisk shim during canister_init. No need to prepend here.
 
     # 3. Extract method metadata from the Python source
-    # For multi-file / multi-canister projects:
-    #   - Extract from the full src/ tree so cross-canister types (e.g. AccountArgs
-    #     from canister2/types.py) are in the registry when resolving method params.
-    #   - Then filter methods to only keep those defined in the entry file's directory
-    #     (avoids picking up methods from other canisters that cause .did collisions).
-    py_entry_file = paths.get("py_entry_file", "")
-    user_src_dir = os.path.dirname(py_entry_file) if py_entry_file else ""
-    if user_src_dir and os.path.isdir(user_src_dir):
-        # Determine entry dir method names (for filtering)
-        entry_dir_sources = []
-        for root, _dirs, files in os.walk(user_src_dir):
-            for fname in sorted(files):
-                if fname.endswith(".py"):
-                    with open(os.path.join(root, fname), "r") as f:
-                        entry_dir_sources.append(f.read())
-        entry_raw = "\n".join(entry_dir_sources)
-        try:
-            entry_methods, entry_type_defs, entry_lifecycle = extract_methods_from_python(entry_raw)
-        except GuardError as e:
-            _exit_for_guards(e)
-        entry_method_names = {m["name"] for m in entry_methods}
-        entry_lifecycle_keys = set(entry_lifecycle.keys())
-
-        # Find the src/ root for the full tree extraction
-        entry_parts = os.path.normpath(py_entry_file).split(os.sep)
-        src_root = user_src_dir  # default: just use entry dir
-        if "src" in entry_parts:
-            src_idx = entry_parts.index("src")
-            candidate = os.sep.join(entry_parts[: src_idx + 1])
-            if os.path.isdir(candidate):
-                src_root = candidate
-
-        # Extract from full src/ tree (types + methods with correct type resolution)
-        # Put entry dir sources FIRST so entry dir methods appear first in the AST
-        # and win deduplication (e.g. heartbeat_async vs heartbeat_sync both have
-        # get_initialized with different return types)
-        norm_entry_dir = os.path.normpath(user_src_dir)
-        all_sources = list(entry_dir_sources)  # entry dir first
-        for root, _dirs, files in os.walk(src_root):
-            if os.path.normpath(root).startswith(norm_entry_dir):
-                continue  # already included from entry dir
-            for fname in sorted(files):
-                if fname.endswith(".py"):
-                    with open(os.path.join(root, fname), "r") as f:
-                        all_sources.append(f.read())
-        all_raw = "\n".join(all_sources)
-        # Guards were checked on the entry directory's methods, the only ones kept.
-        all_methods, type_defs, all_lifecycle = extract_methods_from_python(all_raw, check_guards=False)
-
-        # Filter: keep only methods/lifecycle from the entry directory
-        # Deduplicate by name (other canisters may define methods with the same name)
-        methods = []
-        seen_names = set()
-        for m in all_methods:
-            if m["name"] in entry_method_names and m["name"] not in seen_names:
-                methods.append(m)
-                seen_names.add(m["name"])
-        lifecycle = {k: entry_lifecycle[k] for k in entry_lifecycle_keys}
-        # Override type_defs with entry-dir types to avoid name collisions
-        # (e.g. StatusRecord defined differently in multiple canisters)
-        type_defs.update(entry_type_defs)
-    else:
-        try:
-            methods, type_defs, lifecycle = extract_methods_from_python(python_source)
-        except GuardError as e:
-            _exit_for_guards(e)
+    try:
+        methods, type_defs, lifecycle = entry_canister_metadata(paths.get("py_entry_file", ""), python_source)
+    except GuardError as e:
+        _exit_for_guards(e)
     if verbose:
         print(f"Extracted {len(methods)} canister methods from Python source")
         for m in methods:

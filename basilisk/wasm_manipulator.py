@@ -1123,13 +1123,18 @@ class GuardError(ValueError):
 _LIFECYCLE_DECORATORS = ("init", "pre_upgrade", "post_upgrade", "heartbeat", "inspect_message")
 
 
-def extract_methods_from_python(python_source: str, check_guards: bool = True) -> List[Dict]:
+def extract_methods_from_python(
+    python_source: str, check_guards: bool = True, type_source: Optional[str] = None
+) -> List[Dict]:
     """
     Extract method declarations from Python source code.
 
     With check_guards, a guard the canister cannot run raises GuardError,
     naming every such method: a guard that is not a plain name, ** arguments
     that may hold one, and a guard on a lifecycle hook, which never runs it.
+
+    With type_source, types are resolved from it (for example a whole src/
+    tree), while methods and hooks are taken from python_source alone.
 
     Looks for @query and @update decorators and extracts function signatures.
     Parses Record, Variant, and Tuple class definitions to resolve complex types.
@@ -1156,7 +1161,9 @@ def extract_methods_from_python(python_source: str, check_guards: bool = True) -
     lifecycle = {}
 
     # Build type registry from class definitions
-    known_types, type_defs = _build_type_registry(tree)
+    known_types, type_defs = _build_type_registry(
+        ast.parse(type_source) if type_source is not None else tree
+    )
 
     # NOTE: builtin basilisk types are now injected inside _build_type_registry
     # (before the resolution pass) so that imported types resolve correctly.
@@ -1322,6 +1329,18 @@ def extract_methods_from_python(python_source: str, check_guards: bool = True) -
             methods.append(entry)
         else:
             lifecycle[method_type] = entry
+
+    # One name defined more than once (in an if/else, or in two files of the
+    # canister) must not carry two different guards or kinds.
+    first = {}
+    for m in methods:
+        seen = first.setdefault(m["name"], m)
+        if (seen.get("guard"), seen["method_type"]) != (m.get("guard"), m["method_type"]):
+            guard_errors.append(
+                f"{m['name']}() is defined more than once, as @{seen['method_type']} with guard "
+                f"{seen.get('guard')} and as @{m['method_type']} with guard {m.get('guard')}; "
+                "keep one definition"
+            )
 
     if check_guards and guard_errors:
         raise GuardError("\n".join(guard_errors))
