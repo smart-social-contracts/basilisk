@@ -149,3 +149,19 @@ def test_nat8_result_in_range(canister):
 def test_nat8_result_out_of_range_is_an_error(canister):
     err = call_canister_expect_trap(canister, "nat8_from_nat16", "(256 : nat16)", example_dir=EXAMPLE_DIR)
     assert "out of range" in err
+
+
+def nulls(n):
+    return "(vec { " + "; ".join(["null"] * n) + " })"
+
+
+def test_a_small_message_may_ask_for_little(canister):
+    # 2,000 nulls take 11 bytes and about 8,000 decoding units, within the 10,000 a small message may use.
+    result = parse_candid_text(call_canister(canister, "count_nulls", nulls(2_000), example_dir=EXAMPLE_DIR))
+    assert result == 2_000
+
+
+def test_a_small_message_may_not_ask_for_much(canister):
+    # 10,000 nulls take 11 bytes too, but about 40,000 units.
+    err = call_canister_expect_trap(canister, "count_nulls", nulls(10_000), example_dir=EXAMPLE_DIR)
+    assert "exceeds the limit" in err

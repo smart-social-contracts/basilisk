@@ -19,6 +19,15 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
   - `ic.candid_encode` failing (it returned empty bytes);
   - a Cedar context that is neither str nor None (it counted as no context).
 - Calls carry more than 2^64 cycles when asked to (`with_cycles128`, `call_raw128`); the amount used to become 0.
+- Decoding has limits, for call arguments, replies and `ic.candid_decode`: decoding work of at most 20 of candid's cost
+  units per byte of the message (at least 10,000, at most 12 million), 256 levels of nesting, 1,000 types and 64 KiB
+  of type table. Every 2 MiB message of up to 5.7 units per byte passes; lists of one-field records or bare variants
+  pass up to about 0.6 MB. A message over a limit is refused: an argument traps; a reply arrives as the call's `Err`,
+  where one too deep used to trap the callback and one too large could run it to the instruction limit; and
+  `ic.candid_decode` raises `ValueError` where it trapped. See `docs/CANDID_DECODING_LIMITS.md`.
+- A record or variant that arrives without its declared type (in a reply, an extra argument, or a value of another
+  type) is found through an index of the canister's type definitions built once. Each such value used to cost a pass
+  over all of them: a thousand records in a 1 KB message cost 6 B instructions in a canister with 180 record types.
 
 ### Fixed
 

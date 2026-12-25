@@ -1,4 +1,5 @@
 from basilisk import (
+    Vec,
     empty,
     float64,
     float32,
@@ -235,3 +236,8 @@ def print_empty(empty: empty) -> empty:
 @query
 def nat8_from_nat16(n: nat16) -> nat8:
     return n
+
+
+@query
+def count_nulls(nulls: Vec[null]) -> nat32:
+    return len(nulls)

@@ -33,6 +33,7 @@ use std::{convert::TryInto as _BasiliskTraitTryInto, str::FromStr as _BasiliskTr
 mod ic_api;
 mod type_conversions;
 mod async_handler;
+mod candid_limits;
 mod python_init;
 mod method_dispatch;
 mod wasm_data;

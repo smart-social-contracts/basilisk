@@ -425,7 +425,7 @@ unsafe extern "C" fn ic_candid_decode(
         Ok(b) => b,
         Err(_) => { ic_cdk::trap("candid_decode: expected bytes argument"); }
     };
-    match candid::IDLArgs::from_bytes(&bytes) {
+    match crate::candid_limits::decode(&bytes) {
         Ok(args) => {
             let s = format!("{}", args);
             match PyObjectRef::from_str(&s) {
@@ -433,7 +433,7 @@ unsafe extern "C" fn ic_candid_decode(
                 Err(_) => core::ptr::null_mut(),
             }
         }
-        Err(e) => { ic_cdk::trap(&format!("candid_decode error: {}", e)); }
+        Err(e) => raise_value_error(&format!("candid_decode error: {}", e)),
     }
 }
 

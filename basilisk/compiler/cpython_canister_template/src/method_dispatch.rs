@@ -613,7 +613,7 @@ fn decode_candid_response_typed(
     }
 
     // Typeless decoding
-    let idl_args = candid::IDLArgs::from_bytes(raw_bytes)
+    let idl_args = crate::candid_limits::decode(raw_bytes)
         .map_err(|e| format!("Failed to decode the reply: {}", e))?;
     match idl_args.args.into_iter().next() {
         Some(first_val) => idl_value_to_python(&first_val)
@@ -633,7 +633,7 @@ fn decode_with_type_hint(raw_bytes: &[u8], type_hint: &str) -> Result<basilisk_c
     let return_type = env.find_type("__Return")
         .map_err(|e| format!("Type __Return not found: {}", e))?;
 
-    let idl_args = candid::IDLArgs::from_bytes_with_types(raw_bytes, &env, &[return_type.clone()])
+    let idl_args = crate::candid_limits::decode_with_types(raw_bytes, &env, &[return_type.clone()])
         .map_err(|e| format!("Typed decode failed: {}", e))?;
 
     if let Some(first_val) = idl_args.args.into_iter().next() {
@@ -697,7 +697,7 @@ fn decode_candid_args_to_python(
     arg_bytes: &[u8],
     params: &[crate::wasm_data::ParamInfo],
 ) -> Vec<basilisk_cpython::PyObjectRef> {
-    let idl_args = candid::IDLArgs::from_bytes(arg_bytes).unwrap_or_else(|e| {
+    let idl_args = crate::candid_limits::decode(arg_bytes).unwrap_or_else(|e| {
         ic_cdk::trap(&format!("Failed to decode Candid args: {}", e));
     });
 
@@ -748,7 +748,8 @@ fn idl_value_to_python_typed(
     use candid::IDLValue;
 
     // Resolve named type references (e.g. "ExtensionCallArgs" → "record { ... }")
-    let resolved = expected_type.map(|t| resolve_type(t, type_defs));
+    // Resolved only for the values whose type has parts; most values are primitives.
+    let resolved = || expected_type.map(|t| resolve_type(t, type_defs));
 
     match value {
         IDLValue::Null => Ok(basilisk_cpython::PyObjectRef::none()),
@@ -795,14 +796,14 @@ fn idl_value_to_python_typed(
             .map_err(|e| e.to_rust_err_string()),
         IDLValue::None => Ok(basilisk_cpython::PyObjectRef::none()),
         IDLValue::Opt(inner) => {
-            let inner_type = resolved.and_then(|r| {
+            let inner_type = resolved().and_then(|r| {
                 let r = r.trim();
                 if r.starts_with("opt ") { Some(&r[4..]) } else { None }
             });
             idl_value_to_python_typed(inner.as_ref(), inner_type, type_defs)
         }
         IDLValue::Vec(items) => {
-            let elem_type = resolved.and_then(|r| {
+            let elem_type = resolved().and_then(|r| {
                 let r = r.trim();
                 if r.starts_with("vec ") { Some(&r[4..]) } else { None }
             });
@@ -828,33 +829,23 @@ fn idl_value_to_python_typed(
             }
         }
         IDLValue::Record(fields) => {
-            // Parse field definitions from the expected type (if available)
-            let resolved_str = resolved.unwrap_or("");
-            let mut field_defs: Vec<(String, String)> = if let Some(inner) = strip_compound_wrapper(resolved_str, "record") {
-                parse_fields(inner)
-            } else {
-                Vec::new()
-            };
-
-            // If no expected type, try to auto-detect from TYPE_DEFS by matching field hashes.
-            // This is needed for cross-canister responses where the return type is unknown.
-            if field_defs.is_empty() && !fields.is_empty() {
-                let field_ids: Vec<u32> = fields.iter().filter_map(|f| match &f.id {
-                    candid::types::Label::Id(id) | candid::types::Label::Unnamed(id) => Some(*id),
-                    candid::types::Label::Named(name) => Some(candid_field_hash(name)),
-                }).collect();
-                field_defs = try_match_record_type_from_hashes(&field_ids, type_defs);
-            }
-
-            // Build hash → (name, type) map for field-name resolution
-            let hash_to_field: HashMap<u32, (String, String)> = field_defs
-                .iter()
-                .map(|(name, typ)| (candid_field_hash(name), (name.clone(), typ.clone())))
-                .collect();
+            // The expected type's fields, or, for a value that arrives without
+            // one (a cross-canister response, say), those of the TYPE_DEFS
+            // record with the same field hashes.
+            let expected = resolved()
+                .and_then(|r| compound_type(r, "record"))
+                .filter(|record| !record.fields.is_empty());
+            let record = expected.or_else(|| {
+                let field_ids = fields.iter().map(|f| match &f.id {
+                    candid::types::Label::Id(id) | candid::types::Label::Unnamed(id) => *id,
+                    candid::types::Label::Named(name) => candid_field_hash(name),
+                });
+                type_defs_index().record_with_fields(field_ids.collect())
+            });
 
             // Determine if this is a tuple record
-            let is_tuple = if !field_defs.is_empty() {
-                is_tuple_record(&field_defs)
+            let is_tuple = if let Some(record) = &record {
+                record.is_tuple
             } else {
                 // Fallback heuristic when no type info: consecutive numeric IDs
                 !fields.is_empty()
@@ -871,7 +862,7 @@ fn idl_value_to_python_typed(
                     .iter()
                     .enumerate()
                     .map(|(i, f)| {
-                        let ft = field_defs.get(i).map(|(_, t)| t.as_str());
+                        let ft = record.as_ref().and_then(|r| r.fields.get(i)).map(|(_, t)| t.as_str());
                         idl_value_to_python_typed(&f.val, ft, type_defs)
                     })
                     .collect();
@@ -883,18 +874,18 @@ fn idl_value_to_python_typed(
                 let dict = basilisk_cpython::PyDict::new()
                     .map_err(|e| e.to_rust_err_string())?;
                 for field in fields {
+                    let declared = |hash: u32| record.as_ref().and_then(|r| r.by_hash.get(&hash));
                     let (key, field_type): (String, Option<&str>) = match &field.id {
                         candid::types::Label::Named(name) => {
-                            let ft = hash_to_field.get(&candid_field_hash(name))
-                                .map(|(_, t)| t.as_str());
+                            let ft = declared(candid_field_hash(name)).map(|(_, t)| t.as_str());
                             // Add back keyword underscore for Python dict key
                             (add_keyword_underscore(name), ft)
                         }
                         candid::types::Label::Id(id) | candid::types::Label::Unnamed(id) => {
-                            if let Some((name, typ)) = hash_to_field.get(id) {
+                            if let Some((name, typ)) = declared(*id) {
                                 (add_keyword_underscore(name), Some(typ.as_str()))
-                            } else if let Some(name) = reverse_field_hash(*id, type_defs) {
-                                (add_keyword_underscore(&name), None)
+                            } else if let Some(name) = type_defs_index().names.get(id) {
+                                (add_keyword_underscore(name), None)
                             } else {
                                 (format!("_{}", id), None)
                             }
@@ -908,50 +899,37 @@ fn idl_value_to_python_typed(
             }
         }
         IDLValue::Variant(variant) => {
-            // Parse case definitions from the expected type
-            let resolved_str = resolved.unwrap_or("");
-            let mut case_defs: Vec<(String, String)> = if let Some(inner) = strip_compound_wrapper(resolved_str, "variant") {
-                parse_fields(inner)
-            } else {
-                Vec::new()
+            // The expected type's cases, or those of the first TYPE_DEFS
+            // variant with this case.
+            let case_id = match &variant.0.id {
+                candid::types::Label::Id(id) | candid::types::Label::Unnamed(id) => *id,
+                candid::types::Label::Named(name) => candid_field_hash(name),
             };
-
-            // If no expected type, try to auto-detect from TYPE_DEFS by matching case hashes.
-            if case_defs.is_empty() {
-                let case_ids: Vec<u32> = match &variant.0.id {
-                    candid::types::Label::Id(id) | candid::types::Label::Unnamed(id) => vec![*id],
-                    candid::types::Label::Named(name) => vec![candid_field_hash(name)],
-                };
-                case_defs = try_match_variant_type_from_hashes(&case_ids, type_defs);
-            }
-
-            let hash_to_case: HashMap<u32, (String, String)> = case_defs
-                .into_iter()
-                .map(|(name, typ)| (candid_field_hash(&name), (name, typ)))
-                .collect();
+            let expected = resolved()
+                .and_then(|r| compound_type(r, "variant"))
+                .filter(|variant_type| !variant_type.fields.is_empty());
+            let variant_type = expected.or_else(|| type_defs_index().variants.get(&case_id).cloned());
+            let declared = variant_type.as_ref().and_then(|v| v.by_hash.get(&case_id));
 
             let dict = basilisk_cpython::PyDict::new()
                 .map_err(|e| e.to_rust_err_string())?;
             let (key, case_type) = match &variant.0.id {
                 candid::types::Label::Named(name) => {
-                    let ct = hash_to_case.get(&candid_field_hash(name))
-                        .map(|(_, t)| t.clone());
+                    let ct = declared.map(|(_, t)| t.as_str());
                     // Add back keyword underscore for Python dict key
                     (add_keyword_underscore(name), ct)
                 }
                 candid::types::Label::Id(id) | candid::types::Label::Unnamed(id) => {
-                    if let Some((name, typ)) = hash_to_case.get(id) {
-                        (add_keyword_underscore(name), Some(typ.clone()))
-                    } else if let Some(name) = reverse_field_hash(*id, type_defs) {
-                        (add_keyword_underscore(&name), None)
+                    if let Some((name, typ)) = declared {
+                        (add_keyword_underscore(name), Some(typ.as_str()))
+                    } else if let Some(name) = type_defs_index().names.get(id) {
+                        (add_keyword_underscore(name), None)
                     } else {
                         (format!("_{}", id), None)
                     }
                 }
             };
-            let value = idl_value_to_python_typed(
-                &variant.0.val, case_type.as_deref(), type_defs
-            )?;
+            let value = idl_value_to_python_typed(&variant.0.val, case_type, type_defs)?;
             dict.set_item_str(&key, &value)
                 .map_err(|e| e.to_rust_err_string())?;
             Ok(dict.into_object())
@@ -1457,57 +1435,115 @@ fn is_tuple_record(fields: &[(String, String)]) -> bool {
     })
 }
 
-/// Try to find a matching record type from TYPE_DEFS by matching field hashes.
-/// Used when decoding cross-canister responses where the expected type is unknown.
-/// Returns parsed field definitions if a match is found.
-fn try_match_record_type_from_hashes(
-    field_ids: &[u32],
-    type_defs: &HashMap<String, String>,
-) -> Vec<(String, String)> {
-    if field_ids.is_empty() {
-        return Vec::new();
-    }
-    let mut target: Vec<u32> = field_ids.to_vec();
-    target.sort();
-
-    for (_name, def) in type_defs.iter() {
-        let resolved = def.trim();
-        if let Some(inner) = strip_compound_wrapper(resolved, "record") {
-            let fields = parse_fields(inner);
-            if fields.len() != target.len() {
-                continue;
-            }
-            let mut hashes: Vec<u32> = fields.iter().map(|(n, _)| candid_field_hash(n)).collect();
-            hashes.sort();
-            if hashes == target {
-                return fields;
-            }
-        }
-    }
-    Vec::new()
+/// A record or variant type, parsed once: its fields in order, and by hash.
+struct Compound {
+    fields: Vec<(String, String)>,
+    /// Field hash → (name, type); of two fields with one hash, the later.
+    by_hash: HashMap<u32, (String, String)>,
+    is_tuple: bool,
 }
 
-/// Try to find a matching variant type from TYPE_DEFS by matching case hashes.
-fn try_match_variant_type_from_hashes(
-    case_ids: &[u32],
-    type_defs: &HashMap<String, String>,
-) -> Vec<(String, String)> {
-    if case_ids.is_empty() {
-        return Vec::new();
+impl Compound {
+    fn new(fields: Vec<(String, String)>) -> Self {
+        let by_hash = fields
+            .iter()
+            .map(|(name, typ)| (candid_field_hash(name), (name.clone(), typ.clone())))
+            .collect();
+        let is_tuple = is_tuple_record(&fields);
+        Compound { fields, by_hash, is_tuple }
     }
-    // For variant, we only have ONE case at a time, but the type def has all cases.
-    // We need to find a variant type that contains ALL of the provided case IDs.
-    for (_name, def) in type_defs.iter() {
-        let resolved = def.trim();
-        if let Some(inner) = strip_compound_wrapper(resolved, "variant") {
-            let cases = parse_fields(inner);
-            let case_hashes: Vec<u32> = cases.iter().map(|(n, _)| candid_field_hash(n)).collect();
-            if case_ids.iter().all(|id| case_hashes.contains(id)) {
-                return cases;
+}
+
+thread_local! {
+    /// Record and variant types by their text. The same few come back for
+    /// every value of a message, so each is parsed once.
+    static COMPOUNDS: RefCell<HashMap<String, Rc<Compound>>> = RefCell::new(HashMap::new());
+}
+
+/// The fields of `type_str` when it is a `keyword { ... }` type.
+fn compound_type(type_str: &str, keyword: &str) -> Option<Rc<Compound>> {
+    let inner = strip_compound_wrapper(type_str, keyword)?;
+    COMPOUNDS.with(|cache| {
+        if let Some(parsed) = cache.borrow().get(type_str) {
+            return Some(parsed.clone());
+        }
+        let parsed = Rc::new(Compound::new(parse_fields(inner)));
+        cache.borrow_mut().insert(type_str.to_string(), parsed.clone());
+        Some(parsed)
+    })
+}
+
+/// Lookups by hash over TYPE_DEFS, for values that arrive without a type:
+/// replies, extra arguments, values of another type than declared. Built
+/// once, because going through every definition for each value made one
+/// record cost as much as all of a canister's types.
+///
+/// "First" below is TYPE_DEFS' iteration order, as when each lookup went
+/// through the definitions in turn.
+struct TypeDefsIndex {
+    /// Sorted field hashes → the first record definition with exactly those fields.
+    records: HashMap<Vec<u32>, Rc<Compound>>,
+    /// Case hash → the first variant definition with that case.
+    variants: HashMap<u32, Rc<Compound>>,
+    /// Field or case hash → its first name in the definitions, else in
+    /// WELL_KNOWN_FIELD_NAMES.
+    names: HashMap<u32, String>,
+}
+
+impl TypeDefsIndex {
+    fn new(type_defs: &HashMap<String, String>) -> Self {
+        let mut index = TypeDefsIndex { records: HashMap::new(), variants: HashMap::new(), names: HashMap::new() };
+        for def in type_defs.values() {
+            let def = def.trim();
+            if let Some(record) = compound_type(def, "record") {
+                for (name, _) in &record.fields {
+                    index.names.entry(candid_field_hash(name)).or_insert_with(|| name.clone());
+                }
+                let mut hashes: Vec<u32> = record.fields.iter().map(|(name, _)| candid_field_hash(name)).collect();
+                hashes.sort();
+                index.records.entry(hashes).or_insert(record);
+            }
+            if let Some(variant) = compound_type(def, "variant") {
+                for (name, _) in &variant.fields {
+                    let hash = candid_field_hash(name);
+                    index.names.entry(hash).or_insert_with(|| name.clone());
+                    index.variants.entry(hash).or_insert_with(|| variant.clone());
+                }
             }
         }
+        for &name in WELL_KNOWN_FIELD_NAMES {
+            index.names.entry(candid_field_hash(name)).or_insert_with(|| name.to_string());
+        }
+        index
     }
-    Vec::new()
+
+    /// The first record definition whose field hashes are `field_ids`.
+    fn record_with_fields(&self, mut field_ids: Vec<u32>) -> Option<Rc<Compound>> {
+        if field_ids.is_empty() {
+            return None;
+        }
+        field_ids.sort();
+        self.records.get(&field_ids).cloned()
+    }
+}
+
+/// The index of TYPE_DEFS, built on first use once TYPE_DEFS is set (it does
+/// not change after canister start).
+fn type_defs_index() -> Rc<TypeDefsIndex> {
+    thread_local! {
+        static INDEX: RefCell<Option<Rc<TypeDefsIndex>>> = RefCell::new(None);
+    }
+    INDEX.with(|cell| {
+        if let Some(index) = cell.borrow().as_ref() {
+            return index.clone();
+        }
+        let type_defs = unsafe { TYPE_DEFS.as_ref() };
+        let index = Rc::new(TypeDefsIndex::new(type_defs.unwrap_or(&HashMap::new())));
+        if type_defs.is_some() {
+            *cell.borrow_mut() = Some(index.clone());
+        }
+        index
+    })
 }
 
 /// Compute the Candid field-name hash (same algorithm as the candid crate).
@@ -1549,38 +1585,6 @@ const WELL_KNOWN_FIELD_NAMES: &[&str] = &[
     "id", "key", "token", "principal", "caller", "time", "source", "target",
 ];
 
-/// Try to reverse a Candid field hash to its original name.
-/// First checks TYPE_DEFS field names, then falls back to well-known names.
-fn reverse_field_hash(hash: u32, type_defs: &HashMap<String, String>) -> Option<String> {
-    // Check all field names from TYPE_DEFS
-    for (_name, def) in type_defs.iter() {
-        let resolved = def.trim();
-        // Check record fields
-        if let Some(inner) = strip_compound_wrapper(resolved, "record") {
-            for (field_name, _) in parse_fields(inner) {
-                if candid_field_hash(&field_name) == hash {
-                    return Some(field_name);
-                }
-            }
-        }
-        // Check variant cases
-        if let Some(inner) = strip_compound_wrapper(resolved, "variant") {
-            for (case_name, _) in parse_fields(inner) {
-                if candid_field_hash(&case_name) == hash {
-                    return Some(case_name);
-                }
-            }
-        }
-    }
-    // Check well-known field names
-    for &name in WELL_KNOWN_FIELD_NAMES {
-        if candid_field_hash(name) == hash {
-            return Some(name.to_string());
-        }
-    }
-    None
-}
-
 // ─── Python → Candid conversion ─────────────────────────────────────────────
 
 /// Convert a Python object to a candid::IDLValue based on the type string.
@@ -1606,23 +1610,19 @@ fn python_to_idl_value_inner(
     let resolved = resolve_type(candid_type, type_defs);
 
     // Check for record { ... }
-    if let Some(inner) = strip_compound_wrapper(resolved, "record") {
-        let fields = parse_fields(inner);
-        let is_tuple = is_tuple_record(&fields);
-
-        if is_tuple {
+    if let Some(record) = compound_type(resolved, "record") {
+        if record.is_tuple {
             // Python tuple → positional Candid record
-            return python_tuple_to_record(obj, &fields, type_defs);
+            return python_tuple_to_record(obj, &record.fields, type_defs);
         } else {
             // Python dict → named Candid record
-            return python_dict_to_record(obj, &fields, type_defs);
+            return python_dict_to_record(obj, &record.fields, type_defs);
         }
     }
 
     // Check for variant { ... }
-    if let Some(inner) = strip_compound_wrapper(resolved, "variant") {
-        let cases = parse_fields(inner);
-        let result = python_dict_to_variant(obj, &cases, type_defs);
+    if let Some(variant_type) = compound_type(resolved, "variant") {
+        let result = python_dict_to_variant(obj, &variant_type.fields, type_defs);
         if result.is_err() {
             let repr = obj.str_repr().unwrap_or_else(|_| "<repr failed>".to_string());
             return Err(format!("{} [candid_type='{}', resolved='{}', repr='{}']",

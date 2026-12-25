@@ -186,7 +186,7 @@ fn create_call_result_instance(
     match call_result {
         Ok(raw_bytes) => {
             // Decode Candid response bytes into IDLValues and convert to Python
-            let ok_value = match candid::IDLArgs::from_bytes(&raw_bytes) {
+            let ok_value = match crate::candid_limits::decode(&raw_bytes) {
                 Ok(idl_args) => {
                     if idl_args.args.is_empty() {
                         basilisk_cpython::PyObjectRef::none()

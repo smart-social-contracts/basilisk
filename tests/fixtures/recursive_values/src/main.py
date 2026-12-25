@@ -1,4 +1,4 @@
-from basilisk import Async, Opt, Record, Service, ic, nat32, service_update, update
+from basilisk import Async, Opt, Record, Service, blob, ic, nat32, service_update, text, update
 
 
 class Node(Record):
@@ -29,3 +29,13 @@ def levels_through_a_call(node: Node) -> Async[nat32]:
         levels += 1
         current = current["child"]
     return levels
+
+
+@update
+def candid_decode_error(data: blob) -> text:
+    """What ic.candid_decode raises for `data`, or "" when it decodes."""
+    try:
+        ic.candid_decode(data)
+    except ValueError as e:
+        return str(e)
+    return ""
