@@ -238,7 +238,7 @@ unsafe extern "C" fn ic_canister_balance128(
     _self: *mut ffi::PyObject,
     _args: *mut ffi::PyObject,
 ) -> *mut ffi::PyObject {
-    match PyObjectRef::from_u64(ic_cdk::api::canister_balance128() as u64) {
+    match PyObjectRef::from_u128(ic_cdk::api::canister_balance128()) {
         Ok(obj) => obj.into_ptr(),
         Err(_) => core::ptr::null_mut(),
     }
@@ -312,7 +312,7 @@ unsafe extern "C" fn ic_msg_cycles_available128(
     _self: *mut ffi::PyObject,
     _args: *mut ffi::PyObject,
 ) -> *mut ffi::PyObject {
-    match PyObjectRef::from_u64(ic_cdk::api::call::msg_cycles_available128() as u64) {
+    match PyObjectRef::from_u128(ic_cdk::api::call::msg_cycles_available128()) {
         Ok(obj) => obj.into_ptr(),
         Err(_) => core::ptr::null_mut(),
     }
@@ -332,7 +332,7 @@ unsafe extern "C" fn ic_msg_cycles_refunded128(
     _self: *mut ffi::PyObject,
     _args: *mut ffi::PyObject,
 ) -> *mut ffi::PyObject {
-    match PyObjectRef::from_u64(ic_cdk::api::call::msg_cycles_refunded128() as u64) {
+    match PyObjectRef::from_u128(ic_cdk::api::call::msg_cycles_refunded128()) {
         Ok(obj) => obj.into_ptr(),
         Err(_) => core::ptr::null_mut(),
     }
@@ -613,12 +613,12 @@ unsafe extern "C" fn ic_msg_cycles_accept128(
         Some(o) => o,
         None => return core::ptr::null_mut(),
     };
-    let max_amount: u64 = match obj.extract_u64() {
+    let max_amount: u128 = match obj.extract_u128() {
         Ok(v) => v,
-        Err(_) => { ic_cdk::trap("msg_cycles_accept128: expected int argument"); }
+        Err(_) => { ic_cdk::trap("msg_cycles_accept128: expected a non-negative int argument"); }
     };
-    let accepted = ic_cdk::api::call::msg_cycles_accept128(max_amount as u128);
-    match PyObjectRef::from_u64(accepted as u64) {
+    let accepted = ic_cdk::api::call::msg_cycles_accept128(max_amount);
+    match PyObjectRef::from_u128(accepted) {
         Ok(obj) => obj.into_ptr(),
         Err(_) => core::ptr::null_mut(),
     }

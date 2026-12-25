@@ -13,6 +13,7 @@ make the canister do much more work than its size suggests. The code is
 | Nesting | 256 levels | The canister's stack holds about 1,250. Honest data nests far less: ICRC-3 blocks 12 levels, ICRC index replies 9. |
 | Types in the message's type table | 1,000 | A realm canister, our largest, has 284. |
 | Size of the type table | 64 KiB | |
+| One nat or int | 2,048 bytes on the wire | candid decodes these in time that grows with the square of their length; 2,048 bytes hold more than the 4,300 digits Python makes an int from. |
 
 "Units" are candid's own cost units (`DecoderConfig::set_skipping_quota`): about one per byte of text or blob, 4 per
 element of a `vec bool`, 7 or more per record field, and 4 per element of a `vec null`, whose elements take no bytes
@@ -27,7 +28,12 @@ at all.
 | `ic.candid_decode(data)` | `ValueError`, which the code can catch. |
 
 The messages read "Decoding cost exceeds the limit", "Candid value nests deeper than 256 levels", "Candid message has
-N types, more than 1000" or "Candid type table is larger than 65536 bytes".
+N types, more than 1000", "Candid type table is larger than 65536 bytes" or "Candid nat or int is longer than 2048
+bytes".
+
+A nat or int of up to 2,048 bytes still has to fit Python's limit of 4,300 decimal digits (`sys.int_info`), as it did
+before 0.15.2: the largest 4,300-digit number takes 2,041 bytes, and one of 2,048 bytes can have 4,315 digits, which
+Python refuses with `ValueError`.
 
 ## What passes
 
@@ -43,12 +49,14 @@ message to the start of the Python method, so decoding and conversion to Python)
 | text, ASCII | 2 MB | 2.0 M | 1.0 | 24 M |
 | text, 3-byte characters | 2 MB | 2.0 M | 1.0 | 118 M |
 | blob | 2 MB | 2.0 M | 1.0 | |
-| 10,000 records (nat64, text, principal, nat, bool) | 480 KB | 1.2 M | 2.5 | 2.68 B |
+| 10,000 records (nat64, text, principal, nat, bool) | 480 KB | 1.2 M | 2.5 | 0.99 B |
+| 10,000 small nats | 20 KB | 50 k | 2.5 | 75 M |
+| one nat of 4,300 digits | 2 KB | 2 k | 1.0 | 34 M |
 | ICRC index `get_account_transactions`, 100 transactions | 10 KB | 38 k | 3.7 | |
 | ICRC index `get_account_transactions`, 1,000 transactions | 99 KB | 375 k | 3.8 | |
 | ICRC-3 `icrc3_get_blocks`, 2,000 blocks | 371 KB | 1.86 M | 5.0 | |
 | ICRC-3 reply of the largest size, 2 MiB | 2 MiB | about 10.5 M | 5.0 | |
-| `vec bool`, `vec nat` of small numbers | | | 4.0 | |
+| `vec bool`, `vec nat` of small numbers | 1 MB | 4.0 M | 4.0 | 4.7 B (a `vec nat` of 1,000,000 zeros) |
 | `vec opt T` | | | 5.0 | |
 | list of records with one bool field, list of bare variants | | | 19 | |
 
@@ -67,9 +75,13 @@ That is under a third of the 40 B instructions an update may use, so more than 2
 About 40% of it is candid's own decoding, which a later candid version can lower. A query stops at its own limit of 5 B
 instructions before it gets that far.
 
+Checking the shape of a message before candid reads it costs about 100 instructions per byte when the values have to
+be walked (recursive types such as ICRC-3's `Value`, deep types, or a nat or int in a message over 2,048 bytes): 0.7 M
+for an index page of 100 transactions, 39 M for 2,000 ICRC-3 blocks, 210 M for an ICRC-3 reply of 2 MB.
+
 Messages that ask for much in few bytes are refused at once: a `vec null` of 10,000 elements is 11 bytes long, may
 use 10,000 units and needs 40,000. Before 0.15.2 a `vec null` of 10 million elements, 13 bytes long, cost 25 B
-instructions.
+instructions, and a single nat of 100 KB ran a method or a callback to the instruction limit.
 
 ## Related limits that are not decoding limits
 

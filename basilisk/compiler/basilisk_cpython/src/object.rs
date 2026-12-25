@@ -292,6 +292,33 @@ impl PyObjectRef {
         }
     }
 
+    /// Create a Python int from u128.
+    pub fn from_u128(v: u128) -> Result<PyObjectRef, PyError> {
+        match u64::try_from(v) {
+            Ok(small) => PyObjectRef::from_u64(small),
+            Err(_) => PyObjectRef::from_decimal(&v.to_string()),
+        }
+    }
+
+    /// Create a Python int from i128.
+    pub fn from_i128(v: i128) -> Result<PyObjectRef, PyError> {
+        match i64::try_from(v) {
+            Ok(small) => PyObjectRef::from_i64(small),
+            Err(_) => PyObjectRef::from_decimal(&v.to_string()),
+        }
+    }
+
+    /// Create a Python int from its decimal digits, with an optional
+    /// leading '-'. CPython's limit on the number of digits applies, as it
+    /// does to `int(text)`.
+    pub fn from_decimal(digits: &str) -> Result<PyObjectRef, PyError> {
+        let c_digits = CString::new(digits)?;
+        unsafe {
+            let ptr = ffi::PyLong_FromString(c_digits.as_ptr(), ptr::null_mut(), 10);
+            PyObjectRef::from_owned(ptr).ok_or_else(PyError::fetch)
+        }
+    }
+
     /// Create a Python float from f64.
     pub fn from_f64(v: f64) -> Result<PyObjectRef, PyError> {
         unsafe {

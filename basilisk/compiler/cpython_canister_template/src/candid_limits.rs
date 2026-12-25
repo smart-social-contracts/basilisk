@@ -6,7 +6,8 @@
 //! does: on wasm, candid's recursion check is compiled out, so a value
 //! nested about 1,250 levels deep would overflow the canister's stack, a
 //! trap no caller can catch. The walk refuses deep nesting, large type
-//! tables, and more work than the quota, before any of it is decoded.
+//! tables, very long numbers and more work than the quota, before any of
+//! it is decoded.
 
 use candid::de::DecoderConfig;
 use candid::types::{Type, TypeEnv};
@@ -19,6 +20,10 @@ const MAX_DEPTH: usize = 256;
 const MAX_TYPES: u64 = 1_000;
 /// Bytes of type table per message.
 const MAX_TYPE_TABLE_BYTES: usize = 64 * 1024;
+/// Bytes of one nat or int. candid decodes these in time that grows with
+/// the square of their length, while its quota counts them once. 2,048
+/// bytes hold more than the 4,300 digits Python makes an int from.
+const MAX_INTEGER_BYTES: usize = 2_048;
 
 /// The work a message of `message_len` bytes may ask for, in candid's cost
 /// units.
@@ -85,7 +90,8 @@ fn check_shape(bytes: &[u8]) -> Result<(), String> {
     for _ in 0..arg_count {
         arg_types.push(input.type_ref(table.len())?);
     }
-    if types_bound_depth(&table, &arg_types) {
+    let long_numbers_possible = bytes.len() > MAX_INTEGER_BYTES && mentions_nat_or_int(&table, &arg_types);
+    if types_bound_depth(&table, &arg_types) && !long_numbers_possible {
         return Ok(());
     }
     let walk = Walk { zero_size: zero_size_entries(&table), table };
@@ -101,6 +107,8 @@ fn check_shape(bytes: &[u8]) -> Result<(), String> {
 type TypeRef = i64;
 
 const NULL: TypeRef = -1;
+const NAT: TypeRef = -3;
+const INT: TypeRef = -4;
 const NAT8: TypeRef = -5;
 const RESERVED: TypeRef = -16;
 const EMPTY: TypeRef = -17;
@@ -231,6 +239,12 @@ fn types_bound_depth(table: &[Entry], roots: &[TypeRef]) -> bool {
     true
 }
 
+/// Whether any type of the message is nat or int.
+fn mentions_nat_or_int(table: &[Entry], arg_types: &[TypeRef]) -> bool {
+    let is_integer = |t: &TypeRef| *t == NAT || *t == INT;
+    arg_types.iter().any(is_integer) || table.iter().any(|entry| children(entry).iter().any(is_integer))
+}
+
 fn children(entry: &Entry) -> &[TypeRef] {
     match entry {
         Entry::Opt(inner) | Entry::Vec(inner) => std::slice::from_ref(inner),
@@ -358,7 +372,7 @@ fn primitive(input: &mut Input, t: TypeRef) -> Result<(), String> {
         -6 | -10 => 2,         // nat16, int16
         -7 | -11 | -13 => 4,   // nat32, int32, float32
         -8 | -12 | -14 => 8,   // nat64, int64, float64
-        -3 | -4 => return input.skip_leb(), // nat, int
+        NAT | INT => return input.skip_leb(MAX_INTEGER_BYTES),
         -15 => input.length()?, // text
         PRINCIPAL => return principal(input),
         EMPTY => return Err("a value of type empty".to_string()),
@@ -435,10 +449,14 @@ impl<'a> Input<'a> {
         usize::try_from(self.leb()?).map_err(|_| "length out of range".to_string())
     }
 
-    /// A nat or int of any size.
-    fn skip_leb(&mut self) -> Result<(), String> {
-        while self.byte()? & 0x80 != 0 {}
-        Ok(())
+    /// A nat or int of at most `max_bytes` bytes.
+    fn skip_leb(&mut self, max_bytes: usize) -> Result<(), String> {
+        for _ in 0..max_bytes {
+            if self.byte()? & 0x80 == 0 {
+                return Ok(());
+            }
+        }
+        Err(over_limit(format!("Candid nat or int is longer than {} bytes", max_bytes)))
     }
 
     fn type_ref(&mut self, table_len: usize) -> Result<TypeRef, String> {

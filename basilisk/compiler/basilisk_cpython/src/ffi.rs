@@ -185,6 +185,7 @@ extern "C" {
     pub fn PyLong_FromLongLong(v: core::ffi::c_longlong) -> *mut PyObject;
     pub fn PyLong_FromUnsignedLongLong(v: core::ffi::c_ulonglong) -> *mut PyObject;
     pub fn PyLong_FromDouble(v: core::ffi::c_double) -> *mut PyObject;
+    pub fn PyLong_FromString(str: *const c_char, pend: *mut *mut c_char, base: c_int) -> *mut PyObject;
     pub fn PyLong_AsLong(o: *mut PyObject) -> c_long;
     pub fn PyLong_AsUnsignedLong(o: *mut PyObject) -> core::ffi::c_ulong;
     pub fn PyLong_AsLongLong(o: *mut PyObject) -> core::ffi::c_longlong;

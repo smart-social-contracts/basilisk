@@ -165,3 +165,21 @@ def test_a_small_message_may_not_ask_for_much(canister):
     # 10,000 nulls take 11 bytes too, but about 40,000 units.
     err = call_canister_expect_trap(canister, "count_nulls", nulls(10_000), example_dir=EXAMPLE_DIR)
     assert "exceeds the limit" in err
+
+
+def test_a_nat_of_4300_digits_comes_back_whole(canister):
+    n = int("9" * 4300)  # Python's own limit on digits, and 2,041 bytes on the wire
+    result = parse_candid_text(call_canister(canister, "print_nat", f"({n} : nat)", example_dir=EXAMPLE_DIR))
+    assert result == n
+
+
+def test_an_int_of_4300_digits_comes_back_whole(canister):
+    n = -int("9" * 4300)
+    result = parse_candid_text(call_canister(canister, "print_int", f"({n} : int)", example_dir=EXAMPLE_DIR))
+    assert result == n
+
+
+def test_a_nat_longer_than_2048_bytes_is_refused(canister):
+    digits = "9" * 4400  # 2,089 bytes on the wire
+    err = call_canister_expect_trap(canister, "print_nat", f"({digits} : nat)", example_dir=EXAMPLE_DIR)
+    assert "longer than 2048 bytes" in err

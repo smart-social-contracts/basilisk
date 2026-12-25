@@ -756,22 +756,18 @@ fn idl_value_to_python_typed(
         IDLValue::Bool(b) => Ok(basilisk_cpython::PyObjectRef::from_bool(*b)),
         IDLValue::Text(s) => basilisk_cpython::PyObjectRef::from_str(s)
             .map_err(|e| e.to_rust_err_string()),
-        IDLValue::Nat(n) => {
-            let s = n.0.to_string();
-            let interpreter = unsafe { crate::INTERPRETER_OPTION.as_mut() }
-                .ok_or_else(|| "missing interpreter".to_string())?;
-            interpreter
-                .eval_expression(&format!("int('{}')", s))
-                .map_err(|e| e.to_rust_err_string())
+        // A nat or int is built directly when it fits 64 bits, else from its
+        // decimal digits; CPython's limit on digits applies, as to int(text).
+        IDLValue::Nat(n) => match u64::try_from(&n.0) {
+            Ok(small) => basilisk_cpython::PyObjectRef::from_u64(small),
+            Err(_) => basilisk_cpython::PyObjectRef::from_decimal(&n.0.to_string()),
         }
-        IDLValue::Int(n) => {
-            let s = n.0.to_string();
-            let interpreter = unsafe { crate::INTERPRETER_OPTION.as_mut() }
-                .ok_or_else(|| "missing interpreter".to_string())?;
-            interpreter
-                .eval_expression(&format!("int('{}')", s))
-                .map_err(|e| e.to_rust_err_string())
+        .map_err(|e| e.to_rust_err_string()),
+        IDLValue::Int(n) => match i64::try_from(&n.0) {
+            Ok(small) => basilisk_cpython::PyObjectRef::from_i64(small),
+            Err(_) => basilisk_cpython::PyObjectRef::from_decimal(&n.0.to_string()),
         }
+        .map_err(|e| e.to_rust_err_string()),
         IDLValue::Nat8(n) => basilisk_cpython::PyObjectRef::from_u64(*n as u64)
             .map_err(|e| e.to_rust_err_string()),
         IDLValue::Nat16(n) => basilisk_cpython::PyObjectRef::from_u64(*n as u64)

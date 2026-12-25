@@ -98,7 +98,7 @@ macro_rules! impl_signed_int {
     };
 }
 
-impl_signed_int!(i8, i16, i32, i64, i128);
+impl_signed_int!(i8, i16, i32, i64);
 
 // Unsigned integers
 macro_rules! impl_unsigned_int {
@@ -121,7 +121,31 @@ macro_rules! impl_unsigned_int {
     };
 }
 
-impl_unsigned_int!(u8, u16, u32, u64, u128);
+impl_unsigned_int!(u8, u16, u32, u64);
+
+impl TryIntoPyObject for i128 {
+    fn try_into_py_object(self) -> Result<PyObjectRef, TryIntoVmValueError> {
+        PyObjectRef::from_i128(self).map_err(|e| TryIntoVmValueError(e.to_rust_err_string()))
+    }
+}
+
+impl TryFromPyObject for i128 {
+    fn try_from_py_object(obj: PyObjectRef) -> Result<Self, PyError> {
+        Ok(obj.extract_i64()?.into())
+    }
+}
+
+impl TryIntoPyObject for u128 {
+    fn try_into_py_object(self) -> Result<PyObjectRef, TryIntoVmValueError> {
+        PyObjectRef::from_u128(self).map_err(|e| TryIntoVmValueError(e.to_rust_err_string()))
+    }
+}
+
+impl TryFromPyObject for u128 {
+    fn try_from_py_object(obj: PyObjectRef) -> Result<Self, PyError> {
+        obj.extract_u128()
+    }
+}
 
 // Floats
 impl TryIntoPyObject for f32 {

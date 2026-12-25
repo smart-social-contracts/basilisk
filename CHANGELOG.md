@@ -28,6 +28,13 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
 - A record or variant that arrives without its declared type (in a reply, an extra argument, or a value of another
   type) is found through an index of the canister's type definitions built once. Each such value used to cost a pass
   over all of them: a thousand records in a 1 KB message cost 6 B instructions in a canister with 180 record types.
+- A nat or int is built directly, or from its decimal digits, instead of by compiling `int('...')` for each one: a list
+  of 10,000 small nats takes 75 M instructions instead of 1.75 B. A nat or int longer than 2,048 bytes is refused
+  before candid decodes it, which takes time that grows with the square of its length (a single nat of 100 KB ran a
+  method to the instruction limit); 2,048 bytes hold more than the 4,300 digits Python makes an int from, so nothing
+  that worked is refused.
+- `canister_balance128`, `msg_cycles_available128`, `msg_cycles_refunded128` and `msg_cycles_accept128` return their
+  full 128-bit value; they were cut to 64 bits, and `msg_cycles_accept128` took at most 2^64 - 1.
 
 ### Fixed
 
