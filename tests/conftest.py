@@ -1,18 +1,22 @@
 """
-Shared pytest fixtures for Basilisk CDK integration tests.
+Shared pytest fixtures for the Basilisk CDK shell, filesystem and guards tests.
 
-These tests run against a LIVE canister — they are integration tests,
+These tests run against a deployed canister — they are integration tests,
 not unit tests. This is intentional: mocks won't catch real issues with
 Candid encoding, memfs edge cases, or timer callbacks.
 
-Configuration:
-    Set environment variables or use defaults:
-        BASILISK_TEST_CANISTER  — canister ID (default: gfs5q-6qaaa-aaaae-ag5nq-cai)
-        BASILISK_TEST_NETWORK   — network (default: ic)
+They use the shell_test canister of tests/test_canister on a local network.
+From the repository root (tests/README.md has the details):
 
-Usage:
-    pytest tests/ -v
-    pytest tests/test_shell.py -v -k "test_simple_print"
+    export ICP_PROJECT_ROOT=$PWD/tests/test_canister   # icp finds its network here
+    icp network start -d
+    icp deploy shell_test
+    export BASILISK_TEST_CANISTER=$(icp canister status shell_test --id-only)
+    PYTHONPATH=. pytest tests/test_shell.py -v
+
+Configuration (environment variables):
+    BASILISK_TEST_CANISTER  — canister ID (no default: the tests skip without it)
+    BASILISK_TEST_NETWORK   — network (default: local)
 """
 
 import os
@@ -33,12 +37,11 @@ from basilisk.shell import canister_exec
 # Configuration
 # ---------------------------------------------------------------------------
 
-DEFAULT_CANISTER = "gfs5q-6qaaa-aaaae-ag5nq-cai"  # Dedicated Basilisk OS test canister
-DEFAULT_NETWORK = "ic"
+DEFAULT_NETWORK = "local"
 
 
 def _get_canister():
-    return os.environ.get("BASILISK_TEST_CANISTER", DEFAULT_CANISTER)
+    return os.environ.get("BASILISK_TEST_CANISTER")
 
 
 def _get_network():
@@ -52,7 +55,10 @@ def _get_network():
 @pytest.fixture(scope="session")
 def canister():
     """Canister ID for all tests."""
-    return _get_canister()
+    canister_id = _get_canister()
+    if not canister_id:
+        pytest.skip("BASILISK_TEST_CANISTER is not set: deploy tests/test_canister (see tests/README.md)")
+    return canister_id
 
 
 @pytest.fixture(scope="session")

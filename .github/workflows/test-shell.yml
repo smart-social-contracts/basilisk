@@ -1,19 +1,25 @@
 # IC Tests — Basilisk CDK runtime features (shell exec, filesystem, guards).
-# These run against a live canister on IC mainnet. The canister must already be deployed.
+# Each shard builds the test canister (tests/test_canister) from the checked-out
+# sources, installs it on a local network started in the job, and runs its
+# tests against it. Nothing here needs a key or a live canister.
 # Toolkit-specific IC tests (tasks, wallet, fx, crypto, vetkeys) live in ic-basilisk-toolkit.
+#
+# Pull requests and main run this through test-all.yml, which passes
+# template-from-run so the canister is built on the template that run built
+# or vetted. Run by hand, it uses the published template.
 
 name: IC Tests
 
 env:
     PYTHON_VERSION: "3.13"
 
-concurrency:
-    group: ic-tests-mainnet
-    cancel-in-progress: true
-
 on:
-    pull_request:
     workflow_call:
+        inputs:
+            template-from-run:
+                description: "Build on the run's cpython-canister-template artifact instead of the published template"
+                type: boolean
+                default: false
     workflow_dispatch:
         inputs:
             test_filter:
@@ -21,19 +27,6 @@ on:
                 required: false
                 type: string
                 default: ""
-            canister:
-                description: "Canister ID to test against"
-                required: false
-                type: string
-                default: "gfs5q-6qaaa-aaaae-ag5nq-cai"
-            network:
-                description: "IC network"
-                required: false
-                type: choice
-                default: ic
-                options:
-                    - ic
-                    - local
 
 jobs:
     ic-tests:
@@ -48,11 +41,15 @@ jobs:
                       pytest_args: tests/test_filesystem.py
                     - shard: guards
                       pytest_args: tests/test_guards.py
-        env:
-            BASILISK_TEST_CANISTER: ${{ inputs.canister || 'gfs5q-6qaaa-aaaae-ag5nq-cai' }}
-            BASILISK_TEST_NETWORK: ${{ inputs.network || 'ic' }}
         name: ic-tests (${{ matrix.shard }})
         timeout-minutes: 20
+        env:
+            # icp finds the test canister's local network through its project.
+            ICP_PROJECT_ROOT: ${{ github.workspace }}/tests/test_canister
+            BASILISK_TEST_NETWORK: local
+            # icp fetches its network launcher from the GitHub API, whose
+            # anonymous rate limit runners share.
+            ICP_CLI_GITHUB_TOKEN: ${{ github.token }}
         steps:
             - uses: actions/checkout@v4
 
@@ -60,17 +57,6 @@ jobs:
               run: |
                   curl --proto '=https' --tlsv1.2 -LsSf https://github.com/dfinity/icp-cli/releases/latest/download/icp-cli-installer.sh | sh
                   echo "$HOME/.cargo/bin" >> $GITHUB_PATH
-
-            - name: Import identity
-              run: |
-                  if [ -z "${{ secrets.IC_IDENTITY_PEM }}" ]; then
-                    echo "::error::IC_IDENTITY_PEM secret is not set."
-                    exit 1
-                  fi
-                  echo "${{ secrets.IC_IDENTITY_PEM }}" > /tmp/ci-identity.pem
-                  icp identity import --from-pem /tmp/ci-identity.pem --storage plaintext ci-deploy 2>/dev/null || true
-                  rm /tmp/ci-identity.pem
-                  icp identity default ci-deploy
 
             - name: Set up Python
               uses: actions/setup-python@v5
@@ -81,11 +67,55 @@ jobs:
               run: |
                   pip install -e ".[test]"
 
-            - name: Run tests (${{ matrix.shard }})
+            - name: Download the run's canister template
+              if: inputs.template-from-run
+              uses: actions/download-artifact@v4
+              with:
+                  name: cpython-canister-template
+                  path: ${{ runner.temp }}/template
+
+            - name: Download the published canister template
+              if: ${{ !inputs.template-from-run }}
               run: |
-                  FILTER="${{ inputs.test_filter }}"
-                  if [ -n "$FILTER" ]; then
-                    PYTHONPATH=. python -m pytest tests/ -v -k "$FILTER"
+                  curl -Lf --create-dirs https://github.com/smart-social-contracts/basilisk/releases/download/cpython-wasm-3.13.0-ic1/cpython_canister_template.wasm \
+                    -o "${{ runner.temp }}/template/cpython_canister_template.wasm"
+
+            # Explicit, so the build cannot pick up a template cached in
+            # ~/.config/basilisk or the v{version} release instead.
+            - name: Use it for the build
+              run: |
+                  TEMPLATE="${{ runner.temp }}/template/cpython_canister_template.wasm"
+                  sha256sum "$TEMPLATE"
+                  echo "BASILISK_TEMPLATE_WASM=$TEMPLATE" >> "$GITHUB_ENV"
+
+            # A throwaway key, made before the network starts so that the network
+            # gives it cycles. It creates the canister, so it is the controller
+            # the tests call as; test_guards.py makes its own non-controller.
+            - name: Create the controller identity
+              run: |
+                  icp identity new ci-controller --storage plaintext
+                  icp identity default ci-controller
+                  icp identity principal
+
+            - name: Start a local network
+              run: icp network start -d
+
+            - name: Build and install the test canister
+              run: |
+                  icp deploy shell_test
+                  icp canister status shell_test
+                  # The tests skip when they cannot reach the canister: make sure
+                  # they can, the way they call it, before they run.
+                  CANISTER_ID="$(icp canister status shell_test --id-only)"
+                  icp canister call "$CANISTER_ID" status '()' -n local
+                  echo "BASILISK_TEST_CANISTER=$CANISTER_ID" >> "$GITHUB_ENV"
+
+            - name: Run tests (${{ matrix.shard }})
+              env:
+                  TEST_FILTER: ${{ inputs.test_filter }}
+              run: |
+                  if [ -n "$TEST_FILTER" ]; then
+                    PYTHONPATH=. python -m pytest ${{ matrix.pytest_args }} -v -rs -k "$TEST_FILTER"
                   else
-                    PYTHONPATH=. python -m pytest ${{ matrix.pytest_args }} -v
+                    PYTHONPATH=. python -m pytest ${{ matrix.pytest_args }} -v -rs
                   fi

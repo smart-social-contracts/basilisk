@@ -81,11 +81,11 @@ class TestGuardMetadataExtraction(_GuardMetadataMixin):
 
 
 # ===========================================================================
-# Integration tests — controller access (live canister)
+# Integration tests — controller access (deployed canister)
 # ===========================================================================
 
 class TestControllerAccess:
-    """Verify that the CI identity (a controller) can call guarded endpoints."""
+    """Verify that the default identity (the canister's controller) can call guarded endpoints."""
 
     def test_controller_can_call_shell(self, canister_reachable, canister, network):
         result = exec_on_canister("print('guard_pass')", canister, network)
@@ -102,7 +102,7 @@ class TestControllerAccess:
 
 
 # ===========================================================================
-# Integration tests — non-controller rejection (live canister)
+# Integration tests — non-controller rejection (deployed canister)
 # ===========================================================================
 
 class TestNonControllerRejection:
@@ -122,10 +122,6 @@ class TestNonControllerRejection:
             capture_output=True, text=True,
         )
         yield
-        subprocess.run(
-            ["icp", "identity", "default", "ci-deploy"],
-            capture_output=True, text=True,
-        )
         subprocess.run(
             ["icp", "identity", "delete", self.TEMP_IDENTITY],
             capture_output=True, text=True,
