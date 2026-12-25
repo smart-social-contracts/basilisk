@@ -37,6 +37,24 @@ HASH_LENGTH_IN_BYTES = 28
 MAX_LENGTH_IN_BYTES = 29
 
 
+_BASE32 = "abcdefghijklmnopqrstuvwxyz234567"
+_TEXT_CHARS = frozenset(_BASE32 + "-")
+
+
+def _base32_decode(digits: str) -> bytes:
+    """Lowercase base32 without padding; bits left over at the end are dropped."""
+    buf = 0
+    bits = 0
+    out = bytearray()
+    for c in digits:
+        buf = (buf << 5) | _BASE32.index(c)
+        bits += 5
+        if bits >= 8:
+            bits -= 8
+            out.append((buf >> bits) & 0xFF)
+    return bytes(out)
+
+
 class PrincipalClass(Enum):
     OpaqueId = 1
     SelfAuthenticating = 2
@@ -90,6 +108,34 @@ class Principal:
         p = Principal(bytes=b[CRC_LENGTH_IN_BYTES:])
         if not p.to_str() == s:
             raise Exception("principal format error")
+        return p
+
+    @staticmethod
+    def from_text(text: str):
+        """The principal whose canonical text is `text`: lowercase base32 in
+        groups of five joined by dashes, a CRC32 checksum that matches, and
+        at most 29 bytes. Any other text raises ValueError."""
+        if not isinstance(text, str):
+            raise TypeError(f"principal text must be str, not {type(text).__name__}")
+        if not text:
+            raise ValueError("invalid principal text: empty")
+        if len(text) > 63:
+            raise ValueError("invalid principal text: longer than 63 characters")
+        if not _TEXT_CHARS.issuperset(text):
+            raise ValueError(
+                "invalid principal text: only lowercase letters, digits 2-7 and dashes are allowed"
+            )
+        blob = _base32_decode(text.replace("-", ""))
+        if len(blob) < CRC_LENGTH_IN_BYTES:
+            raise ValueError("invalid principal text: shorter than its checksum")
+        raw = blob[CRC_LENGTH_IN_BYTES:]
+        if len(raw) > MAX_LENGTH_IN_BYTES:
+            raise ValueError("invalid principal text: more than 29 bytes")
+        if int.from_bytes(blob[:CRC_LENGTH_IN_BYTES], "big") != zlib.crc32(raw) & 0xFFFFFFFF:
+            raise ValueError("invalid principal text: wrong checksum")
+        p = Principal(bytes=raw)
+        if p.to_str() != text:
+            raise ValueError("invalid principal text: not in canonical form")
         return p
 
     @staticmethod

@@ -38,18 +38,17 @@ def _load_to_candid_text():
         def __init__(self, value=None):
             self.value = value
 
-    class Principal:
-        def __init__(self, text=""):
-            self._text = text
-        def to_str(self):
-            return self._text
-
-    ns = {"_Opt": _Opt, "Principal": Principal}
+    ns = {"_Opt": _Opt}
+    principal_start = content.find("class Principal:")
+    principal_end = content.find("\n_mod.Principal = Principal", principal_start)
+    exec(content[principal_start:principal_end], ns)
     exec(src, ns)
-    return ns["_to_candid_text"]
+    return ns
 
 
-_to_candid_text = _load_to_candid_text()
+_shim = _load_to_candid_text()
+_to_candid_text = _shim["_to_candid_text"]
+Principal = _shim["Principal"]
 
 
 class TestToCandidText(unittest.TestCase):
@@ -110,3 +109,46 @@ class TestToCandidText(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestNamesAndPrincipals(unittest.TestCase):
+    """Every name is one label or one text, and a principal is written only in canonical text."""
+
+    def test_field_names_are_quoted(self):
+        self.assertEqual(_to_candid_text({"to": True, "type": False}), 'record { "to" = true; "type" = false }')
+
+    def test_a_field_name_stays_one_label(self):
+        self.assertEqual(_to_candid_text({'a"; b': True}), 'record { "a\\"; b" = true }')
+
+    def test_number_field_names_stay_numbers(self):
+        self.assertEqual(_to_candid_text({0: True, "1": False}), "record { 0 = true; 1 = false }")
+
+    def test_a_variant_case_stays_one_label(self):
+        self.assertEqual(_to_candid_text({"Ok": None}), 'variant { "Ok" = null }')
+        self.assertEqual(_to_candid_text({'A"B': None}), 'variant { "A\\"B" = null }')
+
+    def test_other_field_names_are_refused(self):
+        for key, error in ((1.5, TypeError), (-1, ValueError), (2**32, ValueError)):
+            with self.assertRaises(error):
+                _to_candid_text({key: True})
+
+    def test_a_method_name_stays_one_text(self):
+        self.assertEqual(
+            _to_candid_text((Principal.from_str("aaaaa-aa"), "a, b")),
+            'func "aaaaa-aa"."a, b"',
+        )
+
+    def test_a_canonical_principal_is_written(self):
+        self.assertEqual(_to_candid_text(Principal.from_str("2vxsx-fae")), 'principal "2vxsx-fae"')
+        self.assertEqual(_to_candid_text(Principal(b"\x04")), 'principal "2vxsx-fae"')
+
+    def test_other_principal_text_is_refused(self):
+        for p in (Principal.from_str('aaaaa-aa"'), Principal.from_str("2VXSX-FAE"), Principal(bytes(30))):
+            with self.assertRaises(ValueError):
+                _to_candid_text(p)
+            with self.assertRaises(ValueError):
+                _to_candid_text((p, "m"))
+
+    def test_a_value_of_another_type_is_refused(self):
+        with self.assertRaises(TypeError):
+            _to_candid_text(object())

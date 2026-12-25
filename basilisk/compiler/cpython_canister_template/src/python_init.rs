@@ -366,11 +366,48 @@ class Principal:
 
     @staticmethod
     def from_str(s):
+        """Stores the text as given, without checking it (see from_text)."""
         p = Principal.__new__(Principal)
         p._isPrincipal = True
         p._text = s
         p._bytes = None
         return p
+
+    _TEXT_CHARS = frozenset('abcdefghijklmnopqrstuvwxyz234567-')
+
+    @staticmethod
+    def from_text(text):
+        """The principal whose canonical text is `text`: lowercase base32 in
+        groups of five joined by dashes, a CRC32 checksum that matches, and
+        at most 29 bytes. Any other text raises ValueError."""
+        raw = Principal._bytes_of_text(text)
+        p = Principal.__new__(Principal)
+        p._isPrincipal = True
+        p._text = text
+        p._bytes = raw
+        return p
+
+    @staticmethod
+    def _bytes_of_text(text):
+        if not isinstance(text, str):
+            raise TypeError(f'principal text must be str, not {type(text).__name__}')
+        if not text:
+            raise ValueError('invalid principal text: empty')
+        if len(text) > 63:
+            raise ValueError('invalid principal text: longer than 63 characters')
+        if not Principal._TEXT_CHARS.issuperset(text):
+            raise ValueError('invalid principal text: only lowercase letters, digits 2-7 and dashes are allowed')
+        blob = Principal._b32decode(text.replace('-', ''))
+        if len(blob) < 4:
+            raise ValueError('invalid principal text: shorter than its checksum')
+        raw = blob[4:]
+        if len(raw) > 29:
+            raise ValueError('invalid principal text: more than 29 bytes')
+        if int.from_bytes(blob[:4], 'big') != Principal._crc32(raw):
+            raise ValueError('invalid principal text: wrong checksum')
+        if Principal(raw).to_str() != text:
+            raise ValueError('invalid principal text: not in canonical form')
+        return raw
 
     @staticmethod
     def from_hex(s):
@@ -1061,9 +1098,37 @@ def _parse_record_fields(th):
         result[p[:i].strip()] = p[i+1:].strip()
     return result
 
+def _candid_text_literal(s):
+    escaped = s.replace('\\', '\\\\').replace('"', '\\"')
+    return f'"{escaped}"'
+
+def _candid_label(k):
+    """A record field or variant case name in Candid text: a number stays a
+    field number, any other name is written as quoted, escaped text."""
+    if isinstance(k, bool):
+        k = str(k)
+    if isinstance(k, int):
+        if 0 <= k <= 0xFFFFFFFF:
+            return str(k)
+        raise ValueError('a Candid field number must be between 0 and 2**32 - 1')
+    if not isinstance(k, str):
+        raise TypeError(f'a Candid field name must be str or int, not {type(k).__name__}')
+    if k.isascii() and k.isdigit():
+        return k
+    return _candid_text_literal(k)
+
+def _candid_principal_text(p):
+    """The principal's text, which must be canonical (see Principal.from_text)."""
+    text = p.to_str()
+    Principal._bytes_of_text(text)
+    return text
+
 def _to_candid_text(v, type_hint=None):
     """Convert a Python value to Candid text representation (recursive).
-    If type_hint is provided, uses it for correct type annotations."""
+    If type_hint is provided, uses it for correct type annotations.
+    Every name and text is quoted and escaped, and a principal must be in
+    canonical text; a value that cannot be written raises ValueError or
+    TypeError."""
     if v is None:
         return 'null'
     # Auto-wrap with opt when type hint says opt but value is concrete
@@ -1081,8 +1146,7 @@ def _to_candid_text(v, type_hint=None):
     if isinstance(v, float):
         return str(v)
     if isinstance(v, str):
-        escaped = v.replace('\\', '\\\\').replace('"', '\\"')
-        return f'"{escaped}"'
+        return _candid_text_literal(v)
     if isinstance(v, bytes):
         escaped = "".join("\\{:02x}".format(b) for b in v)
         return 'blob "' + escaped + '"'
@@ -1092,27 +1156,26 @@ def _to_candid_text(v, type_hint=None):
         inner_hint = type_hint[3:].strip() if type_hint and type_hint.strip().startswith('opt') else None
         return f'opt {_to_candid_text(v.value, inner_hint)}'
     if isinstance(v, Principal):
-        return f'principal "{v.to_str()}"'
+        return f'principal "{_candid_principal_text(v)}"'
     if isinstance(v, dict):
         # Detect variant: single-key dict where key starts with uppercase
         if len(v) == 1:
             k0, v0 = next(iter(v.items()))
             if isinstance(k0, str) and len(k0) > 0 and (k0[0].isupper() or k0 in ('install','reinstall','upgrade','running','stopping','stopped','get','head','post')):
                 inner = _to_candid_text(v0)
-                return f'variant {{ {k0} = {inner} }}'
+                return f'variant {{ {_candid_label(k0)} = {inner} }}'
         ft = _parse_record_fields(type_hint) if type_hint else {}
-        fields = [f'{k} = {_to_candid_text(val, ft.get(k))}' for k, val in v.items()]
+        fields = [f'{_candid_label(k)} = {_to_candid_text(val, ft.get(k))}' for k, val in v.items()]
         return f'record {{ {"; ".join(fields)} }}'
     if isinstance(v, (list, tuple)):
         # Handle func type: (Principal, method_name_str) — detect by shape
         if len(v) == 2 and isinstance(v[1], str) and isinstance(v[0], Principal):
-            ptxt = v[0].to_str()
-            return f'func "{ptxt}".{v[1]}'
+            ptxt = _candid_principal_text(v[0])
+            return f'func "{ptxt}".{_candid_text_literal(v[1])}'
         elem_hint = type_hint[3:].strip() if type_hint and type_hint.strip().startswith('vec') else None
         items = [_to_candid_text(item, elem_hint) for item in v]
         return f'vec {{ {"; ".join(items)} }}'
-    # Fallback: try str()
-    return str(v)
+    raise TypeError(f'cannot write a {type(v).__name__} in Candid text')
 
 class _ServiceCall:
     """Represents a pending cross-canister call to be yielded from a generator.
@@ -1125,10 +1188,9 @@ class _ServiceCall:
         # Also encode via text path as fallback. None marks a failure, so the
         # call is refused rather than sent with no arguments.
         if call_args:
-            parts = [_to_candid_text(a, arg_type) for a in call_args]
-            candid_text = f"({', '.join(parts)})"
             try:
-                raw_args = _basilisk_ic.candid_encode(candid_text)
+                parts = [_to_candid_text(a, arg_type) for a in call_args]
+                raw_args = _basilisk_ic.candid_encode(f"({', '.join(parts)})")
             except Exception:
                 raw_args = None
         else:

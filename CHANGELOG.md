@@ -64,6 +64,16 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
 - A timer releases its callback, and whatever the callback holds, once it has run or when it is cleared; an interval
   keeps its own until it is cleared. Every callback used to stay in `__main__` as `_timer_cb_N` for the life of the
   canister, so each `ic.set_timer` kept its closure in memory for good.
+- `Principal.from_text(text)` is new: it takes only a principal's canonical text (lowercase base32 in groups of five
+  joined by dashes, a matching checksum, at most 29 bytes) and raises `ValueError` for anything else, on the canister
+  and in the host-side `basilisk` package. `Principal.from_str` and `Principal(text)` still keep any text unchecked.
+  See `docs/PRINCIPALS.md`.
+- The arguments of a call to another canister that has no declared argument types are written in Candid text with
+  every name quoted: a record field, a variant case and a func's method name each stay one label or one text,
+  whatever characters they hold, and a field named like a keyword (`type`) can be sent. A principal goes out only in
+  its canonical text: other text, or more than 29 bytes, makes the call fail ("Failed to encode the call's arguments
+  to Candid") instead of being written as given. A value of a type the text encoding does not know raises
+  `TypeError` there; it used to be written as `str()` of the value.
 
 ### Fixed
 
