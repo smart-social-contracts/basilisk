@@ -436,16 +436,13 @@ fn python_text(text: &str) -> basilisk_cpython::PyObjectRef {
 }
 
 /// The cycles a call carries: its `payment` attribute, 0 when it has none.
-pub fn payment_of(service_call: &basilisk_cpython::PyObjectRef) -> u128 {
+pub fn payment_of(service_call: &basilisk_cpython::PyObjectRef) -> Result<u128, basilisk_cpython::PyError> {
     if !service_call.has_attr("payment") {
-        return 0;
+        return Ok(0);
     }
-    service_call
-        .get_attr("payment")
-        .and_then(|p| p.extract_u128())
-        .unwrap_or_else(|e| {
-            ic_cdk::trap(&format!("_ServiceCall payment must be a non-negative int: {}", e.to_rust_err_string()));
-        })
+    service_call.get_attr("payment").and_then(|p| p.extract_u128()).map_err(|e| {
+        basilisk_cpython::PyError::new(&e.type_name, &format!("_ServiceCall payment must be a non-negative int: {}", e.message))
+    })
 }
 
 /// Extract fields from a Python _ServiceCall object and make an IC inter-canister call.
@@ -485,7 +482,7 @@ async fn perform_service_call(
             ic_cdk::trap(&format!("_ServiceCall missing method_name: {}", e));
         });
 
-    let payment = payment_of(service_call);
+    let payment = payment_of(service_call).unwrap_or_else(|e| ic_cdk::trap(&e.to_rust_err_string()));
 
     // Encode args to Candid
     // The args field is a tuple of Python objects — encode them generically

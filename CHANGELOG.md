@@ -43,6 +43,12 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
   realm's 729 type definitions.
 - A file that cannot be restored from stable memory after an upgrade is reported in the canister log, with its name
   and the reason; it was skipped without a word.
+- An `ic` function given an argument it cannot use raises a Python exception the code can catch, where it trapped:
+  `ic.candid_encode` or `ic.is_controller` given text that is not UTF-8 (a lone surrogate, for example) raises
+  `ValueError`, a cycles amount that is not an int raises `TypeError`, and so on for `candid_decode`, `notify_raw`,
+  `reject`, `reply_raw`, `set_certified_data`, the stable-memory functions, `performance_counter` and the timers.
+  `ic.trap` still ends the message whatever it is given, and `is_controller` never answers yes to an argument it
+  cannot read: uncaught in `inspect_message`, the exception still refuses the message.
 - A timer releases its callback, and whatever the callback holds, once it has run or when it is cleared; an interval
   keeps its own until it is cleared. Every callback used to stay in `__main__` as `_timer_cb_N` for the life of the
   canister, so each `ic.set_timer` kept its closure in memory for good.

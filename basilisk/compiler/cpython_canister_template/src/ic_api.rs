@@ -423,7 +423,7 @@ unsafe extern "C" fn ic_candid_decode(
     };
     let bytes: Vec<u8> = match obj.extract_bytes() {
         Ok(b) => b,
-        Err(_) => { ic_cdk::trap("candid_decode: expected bytes argument"); }
+        Err(e) => return raise_argument_error("candid_decode: expected bytes argument", e),
     };
     match crate::candid_limits::decode(&bytes) {
         Ok(args) => {
@@ -551,7 +551,7 @@ unsafe extern "C" fn ic_candid_encode(
     };
     let s: String = match obj.extract_str() {
         Ok(s) => s,
-        Err(_) => { ic_cdk::trap("candid_encode: expected string argument"); }
+        Err(e) => return raise_argument_error("candid_encode: expected string argument", e),
     };
     match candid_parser::parse_idl_args(&s) {
         Ok(args) => {
@@ -581,9 +581,20 @@ unsafe fn raise_value_error(message: &str) -> *mut ffi::PyObject {
     core::ptr::null_mut()
 }
 
-/// Narrow an extracted int, trapping with `what` when it does not fit.
-fn fits<T: TryFrom<u64>>(value: u64, what: &str) -> T {
-    T::try_from(value).unwrap_or_else(|_| ic_cdk::trap(&format!("{} out of range: {}", what, value)))
+/// Narrow an extracted int; OverflowError when it does not fit.
+fn fits<T: TryFrom<u64>>(value: u64, what: &str) -> Result<T, basilisk_cpython::PyError> {
+    T::try_from(value).map_err(|_| basilisk_cpython::PyError::new("OverflowError", &format!("{} out of range: {}", what, value)))
+}
+
+/// Raise TypeError(message) and return the NULL that signals it.
+fn raise_type_error(message: &str) -> *mut ffi::PyObject {
+    basilisk_cpython::PyError::new("TypeError", message).raise()
+}
+
+/// Raise the error that reading an argument gave, as the same exception,
+/// with what was expected in front.
+fn raise_argument_error(expected: &str, e: basilisk_cpython::PyError) -> *mut ffi::PyObject {
+    basilisk_cpython::PyError::new(&e.type_name, &format!("{}: {}", expected, e.message)).raise()
 }
 
 unsafe extern "C" fn ic_msg_cycles_accept(
@@ -596,7 +607,7 @@ unsafe extern "C" fn ic_msg_cycles_accept(
     };
     let max_amount: u64 = match obj.extract_u64() {
         Ok(v) => v,
-        Err(_) => { ic_cdk::trap("msg_cycles_accept: expected int argument"); }
+        Err(e) => return raise_argument_error("msg_cycles_accept: expected int argument", e),
     };
     let accepted = ic_cdk::api::call::msg_cycles_accept(max_amount);
     match PyObjectRef::from_u64(accepted as u64) {
@@ -615,7 +626,7 @@ unsafe extern "C" fn ic_msg_cycles_accept128(
     };
     let max_amount: u128 = match obj.extract_u128() {
         Ok(v) => v,
-        Err(_) => { ic_cdk::trap("msg_cycles_accept128: expected a non-negative int argument"); }
+        Err(e) => return raise_argument_error("msg_cycles_accept128: expected a non-negative int argument", e),
     };
     let accepted = ic_cdk::api::call::msg_cycles_accept128(max_amount);
     match PyObjectRef::from_u128(accepted) {
@@ -633,8 +644,8 @@ unsafe extern "C" fn ic_performance_counter(
         None => return core::ptr::null_mut(),
     };
     let counter_type: u32 = match obj.extract_u64() {
-        Ok(v) => fits(v, "performance_counter: counter_type"),
-        Err(_) => { ic_cdk::trap("performance_counter: expected int argument"); }
+        Ok(v) => match fits(v, "performance_counter: counter_type") { Ok(x) => x, Err(e) => return e.raise() },
+        Err(e) => return raise_argument_error("performance_counter: expected int argument", e),
     };
     let count = ic_cdk::api::performance_counter(counter_type);
     match PyObjectRef::from_u64(count) {
@@ -672,7 +683,7 @@ unsafe extern "C" fn ic_reject(
     };
     let message: String = match obj.extract_str() {
         Ok(s) => s,
-        Err(_) => { ic_cdk::trap("reject: expected string argument"); }
+        Err(e) => return raise_argument_error("reject: expected string argument", e),
     };
     ic_cdk::api::call::reject(&message);
     PyObjectRef::none().into_ptr()
@@ -688,7 +699,7 @@ unsafe extern "C" fn ic_reply_raw(
     };
     let bytes: Vec<u8> = match obj.extract_bytes() {
         Ok(b) => b,
-        Err(_) => { ic_cdk::trap("reply_raw: expected bytes argument"); }
+        Err(e) => return raise_argument_error("reply_raw: expected bytes argument", e),
     };
     ic_cdk::api::call::reply_raw(&bytes);
     PyObjectRef::none().into_ptr()
@@ -704,7 +715,7 @@ unsafe extern "C" fn ic_set_certified_data(
     };
     let data: Vec<u8> = match obj.extract_bytes() {
         Ok(b) => b,
-        Err(_) => { ic_cdk::trap("set_certified_data: expected bytes argument"); }
+        Err(e) => return raise_argument_error("set_certified_data: expected bytes argument", e),
     };
     ic_cdk::api::set_certified_data(&data);
     PyObjectRef::none().into_ptr()
@@ -754,8 +765,8 @@ unsafe extern "C" fn ic_stable_grow(
         None => return core::ptr::null_mut(),
     };
     let new_pages: u32 = match obj.extract_u64() {
-        Ok(v) => fits(v, "stable_grow: new_pages"),
-        Err(_) => { ic_cdk::trap("stable_grow: expected int argument"); }
+        Ok(v) => match fits(v, "stable_grow: new_pages") { Ok(x) => x, Err(e) => return e.raise() },
+        Err(e) => return raise_argument_error("stable_grow: expected int argument", e),
     };
     match ic_cdk::api::stable::stable_grow(new_pages) {
         Ok(old_size) => match PyObjectRef::from_i64(old_size as i64) {
@@ -776,18 +787,18 @@ unsafe extern "C" fn ic_stable_read(
 ) -> *mut ffi::PyObject {
     let args_tuple = match basilisk_cpython::PyTuple::from_object_unchecked(args) {
         Some(t) => t,
-        None => { ic_cdk::trap("stable_read: expected tuple args"); }
+        None => return raise_type_error("stable_read: expected tuple args"),
     };
     if args_tuple.len() != 2 {
-        ic_cdk::trap("stable_read: expected 2 arguments (offset, length)");
+        return raise_type_error("stable_read: expected 2 arguments (offset, length)");
     }
     let offset: u32 = match args_tuple.get_item(0) {
-        Some(o) => match o.extract_u64() { Ok(v) => fits(v, "stable_read: offset"), Err(_) => { ic_cdk::trap("stable_read: offset must be int"); } },
-        None => { ic_cdk::trap("stable_read: missing offset"); }
+        Some(o) => match o.extract_u64() { Ok(v) => match fits(v, "stable_read: offset") { Ok(x) => x, Err(e) => return e.raise() }, Err(e) => return raise_argument_error("stable_read: offset must be int", e), },
+        None => return raise_type_error("stable_read: missing offset"),
     };
     let length: u32 = match args_tuple.get_item(1) {
-        Some(o) => match o.extract_u64() { Ok(v) => fits(v, "stable_read: length"), Err(_) => { ic_cdk::trap("stable_read: length must be int"); } },
-        None => { ic_cdk::trap("stable_read: missing length"); }
+        Some(o) => match o.extract_u64() { Ok(v) => match fits(v, "stable_read: length") { Ok(x) => x, Err(e) => return e.raise() }, Err(e) => return raise_argument_error("stable_read: length must be int", e), },
+        None => return raise_type_error("stable_read: missing length"),
     };
     let mut buf = vec![0u8; length as usize];
     ic_cdk::api::stable::stable_read(offset, &mut buf);
@@ -804,18 +815,18 @@ unsafe extern "C" fn ic_stable_write(
 ) -> *mut ffi::PyObject {
     let args_tuple = match basilisk_cpython::PyTuple::from_object_unchecked(args) {
         Some(t) => t,
-        None => { ic_cdk::trap("stable_write: expected tuple args"); }
+        None => return raise_type_error("stable_write: expected tuple args"),
     };
     if args_tuple.len() != 2 {
-        ic_cdk::trap("stable_write: expected 2 arguments (offset, data)");
+        return raise_type_error("stable_write: expected 2 arguments (offset, data)");
     }
     let offset: u32 = match args_tuple.get_item(0) {
-        Some(o) => match o.extract_u64() { Ok(v) => fits(v, "stable_write: offset"), Err(_) => { ic_cdk::trap("stable_write: offset must be int"); } },
-        None => { ic_cdk::trap("stable_write: missing offset"); }
+        Some(o) => match o.extract_u64() { Ok(v) => match fits(v, "stable_write: offset") { Ok(x) => x, Err(e) => return e.raise() }, Err(e) => return raise_argument_error("stable_write: offset must be int", e), },
+        None => return raise_type_error("stable_write: missing offset"),
     };
     let data = match args_tuple.get_item(1) {
-        Some(o) => match o.extract_bytes() { Ok(b) => b, Err(_) => { ic_cdk::trap("stable_write: data must be bytes"); } },
-        None => { ic_cdk::trap("stable_write: missing data"); }
+        Some(o) => match o.extract_bytes() { Ok(b) => b, Err(e) => return raise_argument_error("stable_write: data must be bytes", e), },
+        None => return raise_type_error("stable_write: missing data"),
     };
     ic_cdk::api::stable::stable_write(offset, &data);
     PyObjectRef::none().into_ptr()
@@ -831,7 +842,7 @@ unsafe extern "C" fn ic_stable64_grow(
     };
     let new_pages: u64 = match obj.extract_u64() {
         Ok(v) => v,
-        Err(_) => { ic_cdk::trap("stable64_grow: expected int argument"); }
+        Err(e) => return raise_argument_error("stable64_grow: expected int argument", e),
     };
     match ic_cdk::api::stable::stable64_grow(new_pages) {
         Ok(old_size) => match PyObjectRef::from_i64(old_size as i64) {
@@ -852,20 +863,24 @@ unsafe extern "C" fn ic_stable64_read(
 ) -> *mut ffi::PyObject {
     let args_tuple = match basilisk_cpython::PyTuple::from_object_unchecked(args) {
         Some(t) => t,
-        None => { ic_cdk::trap("stable64_read: expected tuple args"); }
+        None => return raise_type_error("stable64_read: expected tuple args"),
     };
     if args_tuple.len() != 2 {
-        ic_cdk::trap("stable64_read: expected 2 arguments (offset, length)");
+        return raise_type_error("stable64_read: expected 2 arguments (offset, length)");
     }
     let offset = match args_tuple.get_item(0) {
-        Some(o) => match o.extract_u64() { Ok(v) => v, Err(_) => { ic_cdk::trap("stable64_read: offset must be int"); } },
-        None => { ic_cdk::trap("stable64_read: missing offset"); }
+        Some(o) => match o.extract_u64() { Ok(v) => v, Err(e) => return raise_argument_error("stable64_read: offset must be int", e), },
+        None => return raise_type_error("stable64_read: missing offset"),
     };
     let length = match args_tuple.get_item(1) {
-        Some(o) => match o.extract_u64() { Ok(v) => v, Err(_) => { ic_cdk::trap("stable64_read: length must be int"); } },
-        None => { ic_cdk::trap("stable64_read: missing length"); }
+        Some(o) => match o.extract_u64() { Ok(v) => v, Err(e) => return raise_argument_error("stable64_read: length must be int", e), },
+        None => return raise_type_error("stable64_read: missing length"),
     };
-    let mut buf = vec![0u8; fits::<usize>(length, "stable64_read: length")];
+    let length: usize = match fits(length, "stable64_read: length") {
+        Ok(n) => n,
+        Err(e) => return e.raise(),
+    };
+    let mut buf = vec![0u8; length];
     ic_cdk::api::stable::stable64_read(offset, &mut buf);
     match PyObjectRef::from_bytes(&buf) {
         Ok(obj) => obj.into_ptr(),
@@ -880,18 +895,18 @@ unsafe extern "C" fn ic_stable64_write(
 ) -> *mut ffi::PyObject {
     let args_tuple = match basilisk_cpython::PyTuple::from_object_unchecked(args) {
         Some(t) => t,
-        None => { ic_cdk::trap("stable64_write: expected tuple args"); }
+        None => return raise_type_error("stable64_write: expected tuple args"),
     };
     if args_tuple.len() != 2 {
-        ic_cdk::trap("stable64_write: expected 2 arguments (offset, data)");
+        return raise_type_error("stable64_write: expected 2 arguments (offset, data)");
     }
     let offset = match args_tuple.get_item(0) {
-        Some(o) => match o.extract_u64() { Ok(v) => v, Err(_) => { ic_cdk::trap("stable64_write: offset must be int"); } },
-        None => { ic_cdk::trap("stable64_write: missing offset"); }
+        Some(o) => match o.extract_u64() { Ok(v) => v, Err(e) => return raise_argument_error("stable64_write: offset must be int", e), },
+        None => return raise_type_error("stable64_write: missing offset"),
     };
     let data = match args_tuple.get_item(1) {
-        Some(o) => match o.extract_bytes() { Ok(b) => b, Err(_) => { ic_cdk::trap("stable64_write: data must be bytes"); } },
-        None => { ic_cdk::trap("stable64_write: missing data"); }
+        Some(o) => match o.extract_bytes() { Ok(b) => b, Err(e) => return raise_argument_error("stable64_write: data must be bytes", e), },
+        None => return raise_type_error("stable64_write: missing data"),
     };
     ic_cdk::api::stable::stable64_write(offset, &data);
     PyObjectRef::none().into_ptr()
@@ -908,19 +923,20 @@ unsafe extern "C" fn ic_is_controller(
         Some(o) => o,
         None => return core::ptr::null_mut(),
     };
-    // Extract principal text: try direct string first, then ._text attribute
-    let principal_text = obj
-        .extract_str()
-        .or_else(|_| {
-            obj.get_attr("_text")
-                .and_then(|t| t.extract_str())
-        })
-        .unwrap_or_else(|_| {
-            ic_cdk::trap("is_controller: expected a Principal or string argument");
-        });
-    let principal = candid::Principal::from_text(&principal_text).unwrap_or_else(|e| {
-        ic_cdk::trap(&format!("is_controller: invalid principal '{}': {}", principal_text, e));
-    });
+    // Extract principal text: a str, or a Principal's ._text. An argument it
+    // cannot read raises; it is never taken for a controller.
+    let text = match obj.extract_str() {
+        Err(e) if e.type_name == "TypeError" => obj.get_attr("_text").and_then(|t| t.extract_str()),
+        read => read,
+    };
+    let principal_text = match text {
+        Ok(text) => text,
+        Err(e) => return raise_argument_error("is_controller: expected a Principal or string argument", e),
+    };
+    let principal = match candid::Principal::from_text(&principal_text) {
+        Ok(p) => p,
+        Err(e) => return raise_value_error(&format!("is_controller: invalid principal: {}", e)),
+    };
     let result = ic_cdk::api::is_controller(&principal);
     PyObjectRef::from_bool(result).into_ptr()
 }
@@ -979,18 +995,18 @@ unsafe extern "C" fn ic_set_timer(
 ) -> *mut ffi::PyObject {
     let args_tuple = match basilisk_cpython::PyTuple::from_object_unchecked(args) {
         Some(t) => t,
-        None => { ic_cdk::trap("set_timer: expected tuple args"); }
+        None => return raise_type_error("set_timer: expected tuple args"),
     };
     if args_tuple.len() != 2 {
-        ic_cdk::trap("set_timer: expected 2 arguments (delay_secs, callback)");
+        return raise_type_error("set_timer: expected 2 arguments (delay_secs, callback)");
     }
     let delay_secs = match args_tuple.get_item(0) {
-        Some(o) => match o.extract_u64() { Ok(v) => v, Err(_) => { ic_cdk::trap("set_timer: delay must be int (seconds)"); } },
-        None => { ic_cdk::trap("set_timer: missing delay"); }
+        Some(o) => match o.extract_u64() { Ok(v) => v, Err(e) => return raise_argument_error("set_timer: delay must be int (seconds)", e), },
+        None => return raise_type_error("set_timer: missing delay"),
     };
     let callback = match args_tuple.get_item(1) {
         Some(o) => o,
-        None => { ic_cdk::trap("set_timer: missing callback"); }
+        None => return raise_type_error("set_timer: missing callback"),
     };
 
     let callback = timer_callback(callback);
@@ -1013,18 +1029,18 @@ unsafe extern "C" fn ic_set_timer_interval(
 ) -> *mut ffi::PyObject {
     let args_tuple = match basilisk_cpython::PyTuple::from_object_unchecked(args) {
         Some(t) => t,
-        None => { ic_cdk::trap("set_timer_interval: expected tuple args"); }
+        None => return raise_type_error("set_timer_interval: expected tuple args"),
     };
     if args_tuple.len() != 2 {
-        ic_cdk::trap("set_timer_interval: expected 2 arguments (interval_secs, callback)");
+        return raise_type_error("set_timer_interval: expected 2 arguments (interval_secs, callback)");
     }
     let interval_secs = match args_tuple.get_item(0) {
-        Some(o) => match o.extract_u64() { Ok(v) => v, Err(_) => { ic_cdk::trap("set_timer_interval: interval must be int (seconds)"); } },
-        None => { ic_cdk::trap("set_timer_interval: missing interval"); }
+        Some(o) => match o.extract_u64() { Ok(v) => v, Err(e) => return raise_argument_error("set_timer_interval: interval must be int (seconds)", e), },
+        None => return raise_type_error("set_timer_interval: missing interval"),
     };
     let callback = match args_tuple.get_item(1) {
         Some(o) => o,
-        None => { ic_cdk::trap("set_timer_interval: missing callback"); }
+        None => return raise_type_error("set_timer_interval: missing callback"),
     };
 
     let callback = timer_callback(callback);
@@ -1050,7 +1066,7 @@ unsafe extern "C" fn ic_clear_timer(
     };
     let id_val: u64 = match obj.extract_u64() {
         Ok(v) => v,
-        Err(_) => { ic_cdk::trap("clear_timer: expected int argument"); }
+        Err(e) => return raise_argument_error("clear_timer: expected int argument", e),
     };
     let key_data = slotmap::KeyData::from_ffi(id_val);
     let timer_id = ic_cdk_timers::TimerId::from(key_data);
@@ -1095,56 +1111,42 @@ unsafe extern "C" fn ic_notify_raw(
 ) -> *mut ffi::PyObject {
     let args_tuple = match basilisk_cpython::PyTuple::from_object_unchecked(args) {
         Some(t) => t,
-        None => { ic_cdk::trap("notify_raw: expected tuple args"); }
+        None => return raise_type_error("notify_raw: expected tuple args"),
     };
     if args_tuple.len() < 3 {
-        ic_cdk::trap("notify_raw: expected at least 3 arguments (canister_id, method, args_raw)");
+        return raise_type_error("notify_raw: expected at least 3 arguments (canister_id, method, args_raw)");
     }
 
-    // Extract canister_id (Principal)
-    let canister_id_obj = args_tuple.get_item(0).unwrap_or_else(|| {
-        ic_cdk::trap("notify_raw: missing canister_id");
-    });
-    let canister_id_str = if let Ok(to_str) = canister_id_obj.get_attr("to_str") {
-        let empty_args = basilisk_cpython::PyTuple::empty().unwrap_or_else(|_| {
-            ic_cdk::trap("notify_raw: failed to create empty args");
-        });
-        let result = to_str.call(&empty_args.into_object(), None).unwrap_or_else(|e| {
-            ic_cdk::trap(&format!("notify_raw: to_str failed: {}", e.to_rust_err_string()));
-        });
-        result.extract_str().unwrap_or_else(|e| {
-            ic_cdk::trap(&format!("notify_raw: to_str not string: {}", e.to_rust_err_string()));
-        })
-    } else {
-        canister_id_obj.extract_str().unwrap_or_else(|e| {
-            ic_cdk::trap(&format!("notify_raw: canister_id not string: {}", e.to_rust_err_string()));
-        })
+    // Extract canister_id (Principal): a Principal (to_str) or its text
+    let canister_id_obj = args_tuple.get_item(0).unwrap();
+    let canister_id_text = match canister_id_obj.get_attr("to_str") {
+        Ok(to_str) => basilisk_cpython::PyTuple::empty()
+            .and_then(|empty| to_str.call(&empty.into_object(), None))
+            .and_then(|text| text.extract_str()),
+        Err(_) => canister_id_obj.extract_str(),
     };
-    let principal = candid::Principal::from_text(&canister_id_str).unwrap_or_else(|e| {
-        ic_cdk::trap(&format!("notify_raw: invalid principal '{}': {}", canister_id_str, e));
-    });
+    let canister_id_str = match canister_id_text {
+        Ok(text) => text,
+        Err(e) => return raise_argument_error("notify_raw: canister_id must be a Principal or its text", e),
+    };
+    let principal = match candid::Principal::from_text(&canister_id_str) {
+        Ok(p) => p,
+        Err(e) => return raise_value_error(&format!("notify_raw: invalid principal: {}", e)),
+    };
 
-    // Extract method name
-    let method_obj = args_tuple.get_item(1).unwrap_or_else(|| {
-        ic_cdk::trap("notify_raw: missing method");
-    });
-    let method = method_obj.extract_str().unwrap_or_else(|e| {
-        ic_cdk::trap(&format!("notify_raw: method not string: {}", e.to_rust_err_string()));
-    });
-
-    // Extract args_raw (bytes)
-    let args_raw_obj = args_tuple.get_item(2).unwrap_or_else(|| {
-        ic_cdk::trap("notify_raw: missing args_raw");
-    });
-    let args_raw = args_raw_obj.extract_bytes().unwrap_or_else(|e| {
-        ic_cdk::trap(&format!("notify_raw: args_raw not bytes: {}", e.to_rust_err_string()));
-    });
+    let method = match args_tuple.get_item(1).unwrap().extract_str() {
+        Ok(m) => m,
+        Err(e) => return raise_argument_error("notify_raw: method must be str", e),
+    };
+    let args_raw = match args_tuple.get_item(2).unwrap().extract_bytes() {
+        Ok(b) => b,
+        Err(e) => return raise_argument_error("notify_raw: args_raw must be bytes", e),
+    };
 
     // Extract cycles (optional, default 0)
-    let cycles: u128 = match args_tuple.get_item(3) {
-        Some(c) => c.extract_u128().unwrap_or_else(|e| {
-            ic_cdk::trap(&format!("notify_raw: cycles must be a non-negative int: {}", e.to_rust_err_string()));
-        }),
+    let cycles: u128 = match args_tuple.get_item(3).map(|c| c.extract_u128()) {
+        Some(Ok(c)) => c,
+        Some(Err(e)) => return raise_argument_error("notify_raw: cycles must be a non-negative int", e),
         None => 0,
     };
 
@@ -1196,31 +1198,29 @@ unsafe extern "C" fn ic_notify_service_call(
 ) -> *mut ffi::PyObject {
     let service_call = match PyObjectRef::from_borrowed(arg) {
         Some(o) => o,
-        None => { ic_cdk::trap("notify_service_call: invalid argument"); }
+        None => return raise_type_error("notify_service_call: invalid argument"),
     };
 
-    // Extract principal text
-    let py_principal = service_call.get_attr("canister_principal").unwrap_or_else(|e| {
-        ic_cdk::trap(&format!("notify_service_call: missing canister_principal: {}", e.to_rust_err_string()));
-    });
-    let principal_text = py_principal
-        .get_attr("_text")
+    let principal_text = match service_call
+        .get_attr("canister_principal")
+        .and_then(|p| p.get_attr("_text"))
         .and_then(|t| t.extract_str())
-        .unwrap_or_else(|e| {
-            ic_cdk::trap(&format!("notify_service_call: cannot extract principal text: {}", e.to_rust_err_string()));
-        });
-    let principal = candid::Principal::from_text(&principal_text).unwrap_or_else(|e| {
-        ic_cdk::trap(&format!("notify_service_call: invalid principal '{}': {}", principal_text, e));
-    });
-
-    // Extract method name
-    let method_name = service_call.get_attr("method_name")
-        .and_then(|m| m.extract_str())
-        .unwrap_or_else(|e| {
-            ic_cdk::trap(&format!("notify_service_call: missing method_name: {}", e.to_rust_err_string()));
-        });
-
-    let payment = crate::method_dispatch::payment_of(&service_call);
+    {
+        Ok(text) => text,
+        Err(e) => return raise_argument_error("notify_service_call: canister_principal must be a Principal", e),
+    };
+    let principal = match candid::Principal::from_text(&principal_text) {
+        Ok(p) => p,
+        Err(e) => return raise_value_error(&format!("notify_service_call: invalid principal: {}", e)),
+    };
+    let method_name = match service_call.get_attr("method_name").and_then(|m| m.extract_str()) {
+        Ok(m) => m,
+        Err(e) => return raise_argument_error("notify_service_call: method_name must be str", e),
+    };
+    let payment = match crate::method_dispatch::payment_of(&service_call) {
+        Ok(p) => p,
+        Err(e) => return e.raise(),
+    };
 
     // Encode args using the same logic as method_dispatch::encode_service_call_args
     let args_raw = crate::method_dispatch::encode_service_call_args(&service_call);
@@ -1271,6 +1271,7 @@ unsafe extern "C" fn ic_notify_service_call(
 unsafe fn extract_mem_id(obj: *mut ffi::PyObject) -> u8 {
     let o = PyObjectRef::from_borrowed(obj).expect("extract_mem_id: null");
     fits(o.extract_u64().expect("extract_mem_id: not int"), "memory_id")
+        .unwrap_or_else(|e| ic_cdk::trap(&e.to_rust_err_string()))
 }
 
 /// Helper: build a Python list of bytes objects from Vec<Vec<u8>>.
@@ -1377,7 +1378,8 @@ unsafe extern "C" fn ic_smap_range(
     let id = extract_mem_id(t.get_item(0).unwrap().as_ptr());
     let start = t.get_item(1).unwrap().extract_bytes().expect("smap_range: start bytes");
     let end = t.get_item(2).unwrap().extract_bytes().expect("smap_range: end bytes");
-    let limit: usize = fits(t.get_item(3).unwrap().extract_u64().expect("smap_range: limit int"), "smap_range: limit");
+    let limit: usize = fits(t.get_item(3).unwrap().extract_u64().expect("smap_range: limit int"), "smap_range: limit")
+        .unwrap_or_else(|e| ic_cdk::trap(&e.to_rust_err_string()));
     pairs_to_pylist(crate::stable_structures::smap_range(id, &start, &end, limit))
 }
 

@@ -100,3 +100,43 @@ def trap(message: str) -> bool:
     ic.trap(message)
 
     return True
+
+
+# An ic function given an argument it cannot use raises, and the code can
+# catch it; ic.trap ends the message whatever it is given.
+UNREADABLE = chr(0xD83D)  # a lone surrogate: a str that is not UTF-8
+
+
+def _raised(action) -> str:
+    try:
+        action()
+    except Exception as e:
+        return type(e).__name__
+    return "nothing raised"
+
+
+@update
+def candid_encode_unreadable() -> str:
+    return _raised(lambda: ic.candid_encode('("' + UNREADABLE + '")'))
+
+
+@update
+def is_controller_unreadable() -> str:
+    try:
+        return "controller" if ic.is_controller(UNREADABLE) else "not a controller"
+    except Exception as e:
+        return type(e).__name__
+
+
+@update
+def msg_cycles_accept_unreadable() -> str:
+    return _raised(lambda: ic.msg_cycles_accept("all of them"))
+
+
+@update
+def trap_unreadable() -> str:
+    try:
+        ic.trap(UNREADABLE)
+    except BaseException:
+        return "caught"
+    return "returned"

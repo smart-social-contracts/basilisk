@@ -174,6 +174,8 @@ extern "C" {
     pub static mut PyExc_SystemError: *mut PyObject;
     pub static mut PyExc_Exception: *mut PyObject;
     pub static mut PyExc_StopIteration: *mut PyObject;
+    pub static mut PyExc_BaseException: *mut PyObject;
+    pub static mut PyExc_OverflowError: *mut PyObject;
     pub fn PyErr_ExceptionMatches(exc: *mut PyObject) -> c_int;
 }
 
@@ -326,6 +328,7 @@ extern "C" {
 
 extern "C" {
     pub fn PyType_IsSubtype(a: *mut PyObject, b: *mut PyObject) -> c_int;
+    pub fn PyObject_IsSubclass(derived: *mut PyObject, cls: *mut PyObject) -> c_int;
 }
 
 // === Conversion helpers ===

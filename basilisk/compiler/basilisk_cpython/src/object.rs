@@ -559,6 +559,36 @@ impl PyError {
         }
     }
 
+    /// Raise this error in Python: as the builtin exception of the same
+    /// name, or, for one that takes more than a message (such as
+    /// UnicodeEncodeError), as ValueError when it is one, else RuntimeError.
+    /// Returns the NULL that a C function returns to signal it.
+    pub fn raise(&self) -> *mut ffi::PyObject {
+        unsafe {
+            let message = match PyObjectRef::from_str(&self.message) {
+                Ok(m) => m,
+                Err(_) => return ptr::null_mut(),
+            };
+            let class = builtin_exception(&self.type_name).unwrap_or(ffi::PyExc_RuntimeError);
+            let built = PyObjectRef::from_borrowed(class)
+                .and_then(|c| crate::PyTuple::new(vec![message.clone()]).ok().map(|args| (c, args)))
+                .and_then(|(c, args)| c.call(&args.into_object(), None).ok());
+            match built {
+                Some(exception) => ffi::PyErr_SetObject(class, exception.as_ptr()),
+                None => {
+                    let fallback = if ffi::PyObject_IsSubclass(class, ffi::PyExc_ValueError) == 1 {
+                        ffi::PyExc_ValueError
+                    } else {
+                        ffi::PyExc_RuntimeError
+                    };
+                    ffi::PyErr_Clear();
+                    ffi::PyErr_SetObject(fallback, message.as_ptr());
+                }
+            }
+            ptr::null_mut()
+        }
+    }
+
     /// Format as "TypeName: message".
     pub fn to_rust_err_string(&self) -> String {
         if self.message.is_empty() {
@@ -572,6 +602,23 @@ impl PyError {
 impl fmt::Display for PyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.to_rust_err_string())
+    }
+}
+
+/// The builtin exception class called `name`, if there is one.
+unsafe fn builtin_exception(name: &str) -> Option<*mut ffi::PyObject> {
+    let builtins = PyObjectRef::from_owned(ffi::PyImport_ImportModule(b"builtins\0".as_ptr() as *const c_char))?;
+    let class = match builtins.get_attr(name) {
+        Ok(class) => class,
+        Err(_) => return None,
+    };
+    match ffi::PyObject_IsSubclass(class.as_ptr(), ffi::PyExc_BaseException) {
+        1 => Some(class.as_ptr()), // builtins keeps it alive
+        -1 => {
+            ffi::PyErr_Clear();
+            None
+        }
+        _ => None,
     }
 }
 

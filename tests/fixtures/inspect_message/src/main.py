@@ -12,6 +12,12 @@ def inspect_message_() -> void:
     if ic.method_name() == "inaccessible":
         return
 
+    if ic.method_name() == "for_controllers":
+        # An argument is_controller cannot read raises; uncaught, it refuses the message.
+        if ic.is_controller(chr(0xD83D)):
+            ic.accept_message()
+        return
+
     raise Exception("Method " + ic.method_name() + " is not allowed")
 
 
@@ -28,3 +34,8 @@ def inaccessible() -> bool:
 @update
 def also_inaccessible() -> bool:
     return False
+
+
+@update
+def for_controllers() -> bool:
+    return True

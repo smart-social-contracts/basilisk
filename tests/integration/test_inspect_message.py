@@ -22,3 +22,8 @@ def test_accessible(canister):
 def test_inaccessible_traps(canister):
     err = call_canister_expect_trap(canister, "inaccessible", example_dir=EXAMPLE_DIR)
     assert len(err) > 0
+
+
+def test_an_unreadable_argument_to_is_controller_refuses_the_message(canister):
+    err = call_canister_expect_trap(canister, "for_controllers", example_dir=EXAMPLE_DIR)
+    assert len(err) > 0

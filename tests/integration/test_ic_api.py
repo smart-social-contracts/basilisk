@@ -42,3 +42,23 @@ def test_canister_balance128(canister):
 def test_trap(canister):
     err = call_canister_expect_trap(canister, "trap", '("here is the message")', example_dir=EXAMPLE_DIR)
     assert "here is the message" in err
+
+
+def test_candid_encode_raises_for_text_it_cannot_read(canister):
+    result = parse_candid_text(call_canister(canister, "candid_encode_unreadable", example_dir=EXAMPLE_DIR, update=True))
+    assert result == "ValueError"
+
+
+def test_is_controller_raises_for_an_argument_it_cannot_read(canister):
+    result = parse_candid_text(call_canister(canister, "is_controller_unreadable", example_dir=EXAMPLE_DIR, update=True))
+    assert result == "ValueError"
+
+
+def test_msg_cycles_accept_raises_for_an_amount_that_is_not_an_int(canister):
+    result = parse_candid_text(call_canister(canister, "msg_cycles_accept_unreadable", example_dir=EXAMPLE_DIR, update=True))
+    assert result == "TypeError"
+
+
+def test_trap_ends_the_message_whatever_it_is_given(canister):
+    err = call_canister_expect_trap(canister, "trap_unreadable", example_dir=EXAMPLE_DIR)
+    assert len(err) > 0
