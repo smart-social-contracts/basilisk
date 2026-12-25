@@ -22,7 +22,7 @@ class TestGeneratePostUpgradeWrapperNoUserFunction:
 
     def test_defines_wrapper_function(self):
         result = _generate_post_upgrade_wrapper(None)
-        assert "def _basilisk_post_upgrade_wrapper():" in result
+        assert "def _basilisk_post_upgrade_wrapper(*args):" in result
 
     def test_does_not_call_user_function(self):
         result = _generate_post_upgrade_wrapper(None)
@@ -68,7 +68,7 @@ class TestGeneratePostUpgradeWrapperWithUserFunction:
             if l.startswith("def _basilisk_post_upgrade_wrapper")
         )
         first_body_line = lines[func_idx + 1]
-        assert first_body_line == "my_post_upgrade()"
+        assert first_body_line == "my_post_upgrade(*args)"
 
     def test_still_runs_schema_check(self):
         result = _generate_post_upgrade_wrapper("my_post_upgrade")
@@ -76,18 +76,33 @@ class TestGeneratePostUpgradeWrapperWithUserFunction:
 
     def test_user_call_before_try_block(self):
         result = _generate_post_upgrade_wrapper("my_post_upgrade")
-        user_call_pos = result.index("my_post_upgrade()")
+        user_call_pos = result.index("my_post_upgrade(*args)")
         try_pos = result.index("try:")
         assert user_call_pos < try_pos
 
     def test_preserves_user_function_name(self):
         for name in ["on_upgrade", "handle_post_upgrade", "post_upgrade_hook"]:
             result = _generate_post_upgrade_wrapper(name)
-            assert f"{name}()" in result
+            assert f"{name}(*args)" in result
 
     def test_is_valid_python(self):
         result = _generate_post_upgrade_wrapper("my_post_upgrade")
         compile(result, "<test>", "exec")
+
+    def test_passes_the_upgrade_arguments_to_the_user_function(self):
+        received = []
+        namespace = {"my_post_upgrade": lambda *args: received.append(args), "_basilisk_ic": None}
+        saved = sys.modules.get("ic_python_db")
+        sys.modules["ic_python_db"] = None  # forces ImportError on import
+        try:
+            exec(_generate_post_upgrade_wrapper("my_post_upgrade"), namespace)
+            namespace["_basilisk_post_upgrade_wrapper"](False, "x")
+        finally:
+            if saved is not None:
+                sys.modules["ic_python_db"] = saved
+            else:
+                sys.modules.pop("ic_python_db", None)
+        assert received == [(False, "x")]
 
     def test_wrapper_executes_without_ic_python_db(self):
         """The wrapper should silently pass when ic_python_db isn't installed."""

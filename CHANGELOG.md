@@ -57,3 +57,6 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
 - `json.loads` reads a surrogate pair (`"\ud83d\ude00"`, which is how Python's `json.dumps` writes an emoji) as the one
   character it stands for. It gave two lone surrogates, so the text had two characters, and returning or sending it
   trapped. A lone surrogate stays, as in CPython; a `\u` escape without four hex digits is a `JSONDecodeError`.
+- A `post_upgrade` hook that takes arguments receives them. Since v0.13.0 the build wraps the hook in a function that
+  took none, so upgrading such a canister trapped with "takes 0 positional arguments" (through v0.17.0). A hook
+  without arguments, as in all of our canisters, was not affected.

@@ -730,11 +730,12 @@ def _generate_post_upgrade_wrapper(user_fn_name: str | None) -> str:
     If ``user_fn_name`` is given, the wrapper calls the user's original function
     first, then runs the check.  If ``None``, the wrapper only runs the check.
     The check is guarded by try/except so canisters without ic_python_db are
-    unaffected.
+    unaffected. The lifecycle entry keeps the user's parameters, so the
+    wrapper passes the upgrade's arguments on to the user's function.
     """
-    call_user = f"    {user_fn_name}()\n" if user_fn_name else ""
+    call_user = f"    {user_fn_name}(*args)\n" if user_fn_name else ""
     return f'''
-def _basilisk_post_upgrade_wrapper():
+def _basilisk_post_upgrade_wrapper(*args):
 {call_user}    try:
         from ic_python_db import Database as _DB
         _db = _DB.get_instance()
