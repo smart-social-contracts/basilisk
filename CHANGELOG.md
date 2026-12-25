@@ -93,6 +93,7 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
 - The CPython source is checked against the commit of its tag (v3.13.0, 60403a54), after a clone and for a cached tree.
 - Workflow inputs reach their scripts through the environment, not by `${{ }}` in the script, and the security audit
   runs with a read-only token and a fixed cargo-audit.
+- CI installs icp-cli 1.11.0, its installer checked by sha256 (it took whatever release was latest).
 
 ### Fixed
 

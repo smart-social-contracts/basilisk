@@ -35,7 +35,9 @@ jobs:
 
             - name: Install icp-cli
               run: |
-                  curl --proto '=https' --tlsv1.2 -LsSf https://github.com/dfinity/icp-cli/releases/latest/download/icp-cli-installer.sh | sh
+                  curl --proto '=https' --tlsv1.2 -fLsS -o "$RUNNER_TEMP/icp-cli-installer.sh" https://github.com/dfinity/icp-cli/releases/download/v1.11.0/icp-cli-installer.sh
+                  echo "871b07385e1eefc782e3a651c3f359f1f5d77aef6973c47f760f313b48e6efa5  $RUNNER_TEMP/icp-cli-installer.sh" | sha256sum --strict -c -
+                  sh "$RUNNER_TEMP/icp-cli-installer.sh"
                   echo "$HOME/.cargo/bin" >> $GITHUB_PATH
 
             - name: Install WASI SDK
@@ -137,7 +139,9 @@ jobs:
 
             - name: Install icp-cli
               run: |
-                  curl --proto '=https' --tlsv1.2 -LsSf https://github.com/dfinity/icp-cli/releases/latest/download/icp-cli-installer.sh | sh
+                  curl --proto '=https' --tlsv1.2 -fLsS -o "$RUNNER_TEMP/icp-cli-installer.sh" https://github.com/dfinity/icp-cli/releases/download/v1.11.0/icp-cli-installer.sh
+                  echo "871b07385e1eefc782e3a651c3f359f1f5d77aef6973c47f760f313b48e6efa5  $RUNNER_TEMP/icp-cli-installer.sh" | sha256sum --strict -c -
+                  sh "$RUNNER_TEMP/icp-cli-installer.sh"
                   echo "$HOME/.cargo/bin" >> $GITHUB_PATH
 
             - name: Set up Python

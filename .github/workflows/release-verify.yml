@@ -141,7 +141,9 @@ jobs:
               # xz: the icp-cli installer unpacks .tar.xz; libdbus: icp links it; git: icp new.
               apt-get update -qq && apt-get install -y -qq curl ca-certificates xz-utils libdbus-1-3 git > /dev/null 2>&1
               # No quotes around =https: this whole script is inside a single-quoted bash -c string.
-              curl --proto =https --tlsv1.2 -LsSf https://github.com/dfinity/icp-cli/releases/latest/download/icp-cli-installer.sh | sh > /dev/null 2>&1
+              curl --proto =https --tlsv1.2 -fLsS -o /tmp/icp-cli-installer.sh https://github.com/dfinity/icp-cli/releases/download/v1.11.0/icp-cli-installer.sh
+              echo "871b07385e1eefc782e3a651c3f359f1f5d77aef6973c47f760f313b48e6efa5  /tmp/icp-cli-installer.sh" | sha256sum --strict -c -
+              sh /tmp/icp-cli-installer.sh > /dev/null 2>&1
               curl --proto =https --tlsv1.2 -LsSf https://github.com/dfinity/ic-wasm/releases/latest/download/ic-wasm-installer.sh | sh > /dev/null 2>&1
               export PATH="$HOME/.cargo/bin:$PATH"
               icp --version
