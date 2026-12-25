@@ -1,4 +1,6 @@
 from basilisk import (
+    Record,
+    Variant,
     Vec,
     empty,
     float64,
@@ -246,3 +248,27 @@ def count_nulls(nulls: Vec[null]) -> nat32:
 @query
 def count_nats(nats: Vec[nat]) -> nat32:
     return len(nats)
+
+
+class Profile(Record):
+    name: text
+    age: nat8
+
+
+class Answer(Variant, total=False):
+    yes: null
+    no: null
+
+
+@query
+def profiles_with_one_that_does_not_fit() -> Vec[Profile]:
+    # The extra field and the other entry must not show in the reject message.
+    return [
+        {"name": "alice", "age": 30, "email": "alice@example.com"},
+        {"name": "bob", "age": 300, "email": "bob@example.com"},
+    ]
+
+
+@query
+def answer_that_is_not_a_variant() -> Answer:
+    return ["kept private"]

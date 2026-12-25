@@ -43,6 +43,9 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
   realm's 729 type definitions.
 - A file that cannot be restored from stable memory after an upgrade is reported in the canister log, with its name
   and the reason; it was skipped without a word.
+- When a method's result cannot be converted to its Candid type, the reject message names the result's type, never its
+  content. It printed the whole result, so fields the declared type leaves out and other users' entries in a list
+  went back to the caller.
 - `os.urandom`, `secrets`, `uuid.uuid4` and `random.SystemRandom` take their bytes from a cryptographic generator
   seeded with all 32 bytes of `raw_rand`, and raise `RuntimeError` until it is seeded, a few rounds after init and
   after every upgrade. Before, `os.urandom` returned zeros, and `secrets` and `uuid4` came from a Mersenne Twister

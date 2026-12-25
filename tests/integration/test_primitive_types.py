@@ -200,3 +200,14 @@ def test_long_nats_beyond_their_shared_budget_are_refused(canister):
     # 33 such nats take 67,353 bytes together, more than 64 KiB.
     ok, out = call_canister_bytes(canister, "count_nats", vec_of_long_nats(33), example_dir=EXAMPLE_DIR)
     assert not ok and "more than 65536 bytes together" in out
+
+
+def test_a_result_that_does_not_fit_is_named_by_type_not_shown(canister):
+    err = call_canister_expect_trap(canister, "profiles_with_one_that_does_not_fit", example_dir=EXAMPLE_DIR)
+    assert "out of range for nat8" in err and "result type list" in err
+    assert "example.com" not in err and "alice" not in err and "300" not in err
+
+
+def test_a_variant_that_is_not_one_is_named_by_type_not_shown(canister):
+    err = call_canister_expect_trap(canister, "answer_that_is_not_a_variant", example_dir=EXAMPLE_DIR)
+    assert "Variant value is not a dict" in err and "kept private" not in err

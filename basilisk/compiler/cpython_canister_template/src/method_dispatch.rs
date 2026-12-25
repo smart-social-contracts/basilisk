@@ -1015,8 +1015,11 @@ pub fn encode_python_to_candid(
     }
 
     let idl_value = python_to_idl_value(py_result, return_type).unwrap_or_else(|e| {
-        let repr = py_result.str_repr().unwrap_or_else(|_| "<repr failed>".to_string());
-        ic_cdk::trap(&format!("Failed to convert Python result to Candid: {} (return_type='{}', repr='{}')", e, return_type, repr));
+        // The type of the result, never its content: the reject goes back to the caller.
+        ic_cdk::trap(&format!(
+            "Failed to convert Python result to Candid: {} (return_type='{}', result type {})",
+            e, return_type, py_result.type_name()
+        ));
     });
 
     let idl_args = candid::IDLArgs::new(&[idl_value]);
@@ -1627,9 +1630,8 @@ fn python_to_idl_value_inner(
     if let Some(variant_type) = compound_type(resolved, "variant") {
         let result = python_dict_to_variant(obj, &variant_type.fields, type_defs);
         if result.is_err() {
-            let repr = obj.str_repr().unwrap_or_else(|_| "<repr failed>".to_string());
-            return Err(format!("{} [candid_type='{}', resolved='{}', repr='{}']",
-                result.unwrap_err(), candid_type, resolved, repr));
+            return Err(format!("{} [candid_type='{}', resolved='{}', type {}]",
+                result.unwrap_err(), candid_type, resolved, obj.type_name()));
         }
         return result;
     }
@@ -1639,7 +1641,7 @@ fn python_to_idl_value_inner(
         "" | "null" => Ok(candid::IDLValue::Null),
         "bool" => Ok(candid::IDLValue::Bool(obj.extract_bool().map_err(|e| e.to_rust_err_string())?)),
         "text" => {
-            let s = obj.extract_str().map_err(|e| e.to_rust_err_string())?;
+            let s = obj.extract_str().map_err(text_error)?;
             Ok(candid::IDLValue::Text(s))
         }
         "nat" => {
@@ -1705,7 +1707,7 @@ fn python_to_idl_value_inner(
             let result = to_str
                 .call(&args.into_object(), None)
                 .map_err(|e| e.to_rust_err_string())?;
-            let text = result.extract_str().map_err(|e| e.to_rust_err_string())?;
+            let text = result.extract_str().map_err(text_error)?;
             let p = candid::Principal::from_text(&text)
                 .map_err(|e| format!("invalid principal: {}", e))?;
             Ok(candid::IDLValue::Principal(p))
@@ -1732,7 +1734,7 @@ fn python_to_idl_value_inner(
                 let empty_args = basilisk_cpython::PyTuple::empty().map_err(|e| e.to_rust_err_string())?;
                 let principal_text = to_str.call(&empty_args.into_object(), None)
                     .map_err(|e| e.to_rust_err_string())?;
-                let text = principal_text.extract_str().map_err(|e| e.to_rust_err_string())?;
+                let text = principal_text.extract_str().map_err(text_error)?;
                 let p = candid::Principal::from_text(&text)
                     .map_err(|e| format!("func principal: {}", e))?;
 
@@ -1742,7 +1744,7 @@ fn python_to_idl_value_inner(
                 }
                 let method_py = basilisk_cpython::PyObjectRef::from_owned(method_obj)
                     .ok_or_else(|| "func: null method obj".to_string())?;
-                let method_name = method_py.extract_str().map_err(|e| e.to_rust_err_string())?;
+                let method_name = method_py.extract_str().map_err(text_error)?;
 
                 Ok(candid::IDLValue::Func(p, method_name))
             }
@@ -1788,7 +1790,7 @@ fn python_to_idl_value_inner(
                     .map_err(|e| e.to_rust_err_string())?;
                 let result = to_str.call(&empty_args.into_object(), None)
                     .map_err(|e| e.to_rust_err_string())?;
-                result.extract_str().map_err(|e| e.to_rust_err_string())?
+                result.extract_str().map_err(text_error)?
             } else if let Ok(canister_id_attr) = obj.get_attr("canister_id") {
                 // Preamble fallback Service class stores principal as self.canister_id
                 let to_str = canister_id_attr.get_attr("to_str")
@@ -1797,7 +1799,7 @@ fn python_to_idl_value_inner(
                     .map_err(|e| e.to_rust_err_string())?;
                 let result = to_str.call(&empty_args.into_object(), None)
                     .map_err(|e| e.to_rust_err_string())?;
-                result.extract_str().map_err(|e| e.to_rust_err_string())?
+                result.extract_str().map_err(text_error)?
             } else {
                 // Fallback: raw Principal (has to_str) or plain string
                 if let Ok(to_str) = obj.get_attr("to_str") {
@@ -1805,7 +1807,7 @@ fn python_to_idl_value_inner(
                         .map_err(|e| e.to_rust_err_string())?;
                     let result = to_str.call(&empty_args.into_object(), None)
                         .map_err(|e| e.to_rust_err_string())?;
-                    result.extract_str().map_err(|e| e.to_rust_err_string())?
+                    result.extract_str().map_err(text_error)?
                 } else {
                     obj.extract_str().map_err(|e| {
                         format!("service: expected Service/Principal or string, got: {}", e.to_rust_err_string())
@@ -1826,9 +1828,19 @@ fn python_to_idl_value_inner(
     }
 }
 
+/// Why a value could not be read as text, without quoting it (a Unicode
+/// error names the character it failed on).
+fn text_error(e: basilisk_cpython::PyError) -> String {
+    if e.type_name == "TypeError" {
+        e.to_rust_err_string()
+    } else {
+        format!("{}: text that is not UTF-8", e.type_name)
+    }
+}
+
 /// Narrow an extracted int to a Candid type, refusing what does not fit.
 fn in_range<T: TryFrom<V>, V: core::fmt::Display + Copy>(value: V, candid_type: &str) -> Result<T, String> {
-    T::try_from(value).map_err(|_| format!("{} out of range for {}", value, candid_type))
+    T::try_from(value).map_err(|_| format!("int out of range for {}", candid_type))
 }
 
 /// Convert a Python dict to a Candid Record.
@@ -1923,9 +1935,8 @@ fn python_dict_to_variant(
         let keys_obj = basilisk_cpython::ffi::PyDict_Keys(obj.as_ptr());
         if keys_obj.is_null() {
             basilisk_cpython::ffi::PyErr_Clear();
-            let repr = obj.str_repr().unwrap_or_else(|_| "<repr failed>".to_string());
             let case_names: Vec<&str> = cases.iter().map(|(n,_)| n.as_str()).collect();
-            return Err(format!("Variant value is not a dict (repr='{}', cases={:?})", repr, case_names));
+            return Err(format!("Variant value is not a dict ({}, cases={:?})", obj.type_name(), case_names));
         }
         let len = basilisk_cpython::ffi::PyList_Size(keys_obj);
         if len != 1 {
@@ -1952,7 +1963,10 @@ fn python_dict_to_variant(
         .enumerate()
         .find(|(_, (name, _))| *name == clean_key || *name == keys)
         .map(|(i, (_, t))| (i, t.as_str()))
-        .ok_or_else(|| format!("Unknown variant case '{}'", keys))?;
+        .ok_or_else(|| {
+            let case_names: Vec<&str> = cases.iter().map(|(n, _)| n.as_str()).collect();
+            format!("Variant case is not one of {:?}", case_names)
+        })?;
 
     // Get the value for this case
     let key = basilisk_cpython::PyObjectRef::from_str(&keys)
