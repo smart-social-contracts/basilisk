@@ -1,7 +1,7 @@
 """
 Integration tests for Basilisk CDK shell — exec, Candid parsing, edge cases.
 
-Tests run against a live canister to verify end-to-end reliability.
+Tests run against a deployed canister to verify end-to-end reliability.
 Toolkit-specific tests (magic commands, database persistence) and shell modes
 (one-shot, file, pipe, watch) live in ic-basilisk-toolkit.
 """
@@ -60,7 +60,7 @@ class TestCandidParsing:
 # ===========================================================================
 
 class TestShellExec:
-    """Test canister_exec against a live canister."""
+    """Test canister_exec against a deployed canister."""
 
     def test_simple_print(self, canister_reachable, canister, network):
         result = exec_on_canister("print('hello')", canister, network)

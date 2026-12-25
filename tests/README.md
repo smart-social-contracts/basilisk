@@ -6,7 +6,7 @@ The test suite is split into three workflows based on **where** they run:
 
 | Workflow | File | Runs on | Trigger |
 |---|---|---|---|
-| **IC Tests** | `test-shell.yml` | Live IC mainnet canister | PR, push to main (via `test-all.yml`), manual |
+| **IC Tests** | `test-shell.yml` | Local icp-cli replica | PR and push to main (via `test-all.yml`), manual |
 | **Local Tests** | `test-integration.yml` | Local icp-cli replica | PR and push to main (via `test-all.yml`), manual |
 | **Upgrade Test** | `test-upgrade.yml` | Local icp-cli replica | PR and push to main (via `test-all.yml`), manual |
 
@@ -17,12 +17,12 @@ template. The template is built whenever its sources
 template; otherwise the published one is reused. Only `test-all.yml` on main
 publishes a template to the rolling `cpython-wasm-3.13.0-ic1` release, and only
 after all suites pass on it, with `template-sources.txt` recording the sources.
-On a PR the IC Tests run the PR's tests against the canister main installed;
-the PR's template is not installed on mainnet.
+No suite needs a secret or a live canister.
 
 ## IC Tests (`test-shell.yml`)
 
-Tests Basilisk CDK runtime features against a live canister on IC mainnet (`gfs5q-6qaaa-aaaae-ag5nq-cai`).
+Tests Basilisk CDK runtime features against the test canister (`tests/test_canister`), built
+from the checked-out sources and installed on a local network that each shard starts.
 
 Toolkit-specific IC tests (tasks, wallet, fx, crypto, vetkeys) live in [ic-basilisk-toolkit](https://github.com/smart-social-contracts/ic-basilisk-toolkit).
 
@@ -34,24 +34,26 @@ Toolkit-specific IC tests (tasks, wallet, fx, crypto, vetkeys) live in [ic-basil
 | filesystem | `test_filesystem.py` | memfs operations, file persistence |
 | guards | `test_guards.py` | Guard metadata extraction, controller-only access |
 
-**Requirements:**
-- `IC_IDENTITY_PEM` secret (CI identity for mainnet calls; principal `ah6ac-cc73l-...`)
-- `IC_CONTROLLER_PEM` secret (optional but recommended): PEM identity that is a
-  current controller of the test canister. When the deploy identity is not a
-  controller, setup uses this key to re-add `IC_IDENTITY_PEM` and perform
-  stop/install/start. One-time repair: `scripts/fix_test_canister_access.sh`
-  (run with `cycleops-ii` after `icp identity reauth cycleops-ii`).
-- The test canister must be deployed (handled by `test-all.yml`'s `setup-ic-canister` job)
-- A concurrency group (`ic-tests-mainnet`) prevents parallel runs from stomping on the shared canister
+**How a shard runs:**
+- It builds the canister on this run's template (`test-all.yml`) or the published one (run by hand)
+- It makes a throwaway `ci-controller` identity before starting the network, so the network gives it
+  cycles, and deploys the canister with it: that identity is the controller the tests call as.
+  `test_guards.py` makes its own non-controller identity for the rejection tests.
 - Each shard has a 20-minute timeout
 
-**Running locally:**
+**Running locally** (from the repository root; uses your default icp identity, which becomes the
+canister's controller):
 ```bash
 pip install -e ".[test]"
-BASILISK_TEST_CANISTER=gfs5q-6qaaa-aaaae-ag5nq-cai \
-BASILISK_TEST_NETWORK=ic \
+export ICP_PROJECT_ROOT=$PWD/tests/test_canister   # icp finds the test canister's network here
+icp network start -d
+icp deploy shell_test
+export BASILISK_TEST_CANISTER=$(icp canister status shell_test --id-only)
 PYTHONPATH=. python -m pytest tests/test_shell.py -v
+icp network stop
 ```
+`BASILISK_TEST_NETWORK` defaults to `local`. Unset `ICP_PROJECT_ROOT` before running the Local Tests
+below: it would point their `icp` calls at this project instead of each fixture's.
 
 ## Local Tests (`test-integration.yml`)
 

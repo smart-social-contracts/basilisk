@@ -25,11 +25,13 @@ python scripts/build_all_wasms.py
 BASILISK_PREBUILT_WASMS=1 pytest tests/integration/ -v
 ```
 
-### IC mainnet tests (requires a deployed test canister)
+### IC tests (shell, filesystem, guards) on a local network
 
 ```bash
-BASILISK_TEST_CANISTER=<canister-id> \
-BASILISK_TEST_NETWORK=ic \
+export ICP_PROJECT_ROOT=$PWD/tests/test_canister
+icp network start -d
+icp deploy shell_test
+export BASILISK_TEST_CANISTER=$(icp canister status shell_test --id-only)
 PYTHONPATH=. pytest tests/test_shell.py -v
 ```
 
