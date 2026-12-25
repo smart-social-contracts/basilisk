@@ -146,6 +146,19 @@ def test_metering(canister):
     assert "PASS main interpreter unmetered" in raw
 
 
+def test_sandbox_hardening(canister):
+    """What the sandbox refuses at its edges: only exact plain types cross
+    the boundary."""
+    raw = call_canister(
+        canister, "test_sandbox_hardening", example_dir=EXAMPLE_DIR
+    )
+    _assert_all_pass(raw, "sandbox hardening")
+    for needle in (
+        "PASS a list subclass does not cross the boundary",
+    ):
+        assert needle in raw, f"missing/failed: {raw}"
+
+
 def test_memory_soak(canister):
     """Linear-memory high-water mark across spawn/close cycles.
 

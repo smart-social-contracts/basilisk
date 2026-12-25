@@ -798,6 +798,41 @@ def test_end_to_end() -> Vec[str]:
     return results
 
 
+def _spawn_with(source, allowed=(), handler=None):
+    h = sb.sha256(source)
+    sb.approve_hash(h)
+    return sb.spawn_subinterpreter(source, h, "ctx", allowed, handler)
+
+
+def _refused(results, label, fn, needle):
+    """PASS when fn() raises an error whose text holds `needle`."""
+    try:
+        fn()
+        results.append(f"FAIL {label}: accepted")
+    except Exception as e:  # noqa: BLE001 - report, don't trap
+        results.append(f"PASS {label}" if needle in str(e)
+                       else f"FAIL {label}: {type(e).__name__}: {e}")
+
+
+@update
+def test_sandbox_hardening() -> Vec[str]:
+    """What the sandbox refuses at its edges, on-wasm (the host harness in
+    tests/subinterp_harness covers the same ground in more detail)."""
+    results = []
+
+    hd = _spawn_with("class L(list): pass\n"
+                     "def get():\n"
+                     "    return {'k': L([1])}\n")
+    try:
+        _refused(results, "a list subclass does not cross the boundary",
+                 lambda: sb.call_in_subinterpreter(hd, "get"),
+                 "type L cannot cross")
+    finally:
+        sb.close_subinterpreter(hd)
+
+    return results
+
+
 @update
 def test_memory_soak(cycles: int) -> Vec[str]:
     """Spawn/close `cycles` subinterpreters with varied allocation patterns;

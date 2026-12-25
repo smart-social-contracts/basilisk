@@ -210,7 +210,11 @@ static void sha256_hex(const uint8_t *data, size_t len, char out_hex[65]) {
 /* used for data that outlives a swap).                                */
 /*                                                                     */
 /* Accepted types (JSON-equivalent): None, bool, int (64-bit), float,  */
-/* str, list/tuple (both decode as list), dict with str keys.          */
+/* str, list/tuple (both decode as list), dict with str keys — the     */
+/* exact built-in types only. A subclass would run Python code of the  */
+/* interpreter that owns it (__len__, __getitem__, __index__, ...)     */
+/* while it is being encoded; with exact types no Python code runs in  */
+/* the encoder, so a container cannot change while it is read.         */
 /* Everything else is rejected with the TYPE NAME only — never repr(), */
 /* which could leak host data into the sandbox.                        */
 /* ------------------------------------------------------------------ */
@@ -260,9 +264,91 @@ static int pd_write_u32(pd_buf *b, uint32_t v) {
     return pd_write(b, &v, 4);
 }
 
+/* A container is written as its tag and a 32-bit count. The count is
+ * filled in after the items, from the number actually written, so the
+ * header always matches what follows it. */
+static int pd_begin_container(pd_buf *b, const char *tag, size_t *count_at) {
+    if (pd_write(b, tag, 1) != 0) {
+        return -1;
+    }
+    *count_at = b->len;
+    return pd_write_u32(b, 0);
+}
+
+static void pd_end_container(pd_buf *b, size_t count_at, uint32_t count) {
+    memcpy(b->buf + count_at, &count, 4);
+}
+
+static int pd_encode(PyObject *obj, pd_buf *b, char *err, size_t errlen,
+                     int depth);
+
+static int pd_encode_nomem(char *err, size_t errlen) {
+    snprintf(err, errlen, "plain-data buffer limit exceeded (%u bytes)",
+             PD_MAX_BYTES);
+    return -1;
+}
+
+/* An exact list or tuple. Each item is held by a strong reference while
+ * it is encoded. */
+static int pd_encode_items(PyObject *seq, pd_buf *b, char *err,
+                           size_t errlen, int depth) {
+    size_t count_at;
+    uint32_t count = 0;
+    if (pd_begin_container(b, "L", &count_at) != 0) {
+        return pd_encode_nomem(err, errlen);
+    }
+    for (Py_ssize_t i = 0; i < PySequence_Fast_GET_SIZE(seq); i++) {
+        PyObject *item = Py_NewRef(PySequence_Fast_GET_ITEM(seq, i));
+        int rc = pd_encode(item, b, err, errlen, depth + 1);
+        Py_DECREF(item);
+        if (rc != 0) {
+            return -1;
+        }
+        count++;
+    }
+    pd_end_container(b, count_at, count);
+    return 0;
+}
+
+/* An exact dict with exact str keys. Key and value are held by strong
+ * references while they are encoded. */
+static int pd_encode_dict(PyObject *dict, pd_buf *b, char *err,
+                          size_t errlen, int depth) {
+    size_t count_at;
+    uint32_t count = 0;
+    if (pd_begin_container(b, "M", &count_at) != 0) {
+        return pd_encode_nomem(err, errlen);
+    }
+    PyObject *key, *value;
+    Py_ssize_t pos = 0;
+    while (PyDict_Next(dict, &pos, &key, &value)) {
+        if (!PyUnicode_CheckExact(key)) {
+            snprintf(err, errlen,
+                     "dict keys must be str at the plain-data boundary "
+                     "(got %.100s)", Py_TYPE(key)->tp_name);
+            return -1;
+        }
+        Py_INCREF(key);
+        Py_INCREF(value);
+        int rc = pd_encode(key, b, err, errlen, depth + 1);
+        if (rc == 0) {
+            rc = pd_encode(value, b, err, errlen, depth + 1);
+        }
+        Py_DECREF(key);
+        Py_DECREF(value);
+        if (rc != 0) {
+            return -1;
+        }
+        count++;
+    }
+    pd_end_container(b, count_at, count);
+    return 0;
+}
+
 /* Encode obj into b. Returns 0 on success; on failure returns -1 with a
  * sanitized message in err (no repr of the value). Must run with the
- * interpreter OWNING obj active. Never leaves a Python exception set. */
+ * interpreter OWNING obj active. Runs no Python code and never leaves a
+ * Python exception set. */
 static int pd_encode(PyObject *obj, pd_buf *b, char *err, size_t errlen,
                      int depth) {
     if (depth > PD_MAX_DEPTH) {
@@ -270,13 +356,13 @@ static int pd_encode(PyObject *obj, pd_buf *b, char *err, size_t errlen,
         return -1;
     }
     if (obj == Py_None) {
-        return pd_write(b, "N", 1);
+        return pd_write(b, "N", 1) == 0 ? 0 : pd_encode_nomem(err, errlen);
     }
     if (PyBool_Check(obj)) { /* before PyLong: bool subclasses int */
         if (pd_write(b, obj == Py_True ? "T" : "F", 1) != 0) goto nomem;
         return 0;
     }
-    if (PyLong_Check(obj)) {
+    if (PyLong_CheckExact(obj)) {
         int overflow = 0;
         long long v = PyLong_AsLongLongAndOverflow(obj, &overflow);
         if (overflow != 0 || (v == -1 && PyErr_Occurred())) {
@@ -288,12 +374,12 @@ static int pd_encode(PyObject *obj, pd_buf *b, char *err, size_t errlen,
         if (pd_write(b, "I", 1) != 0 || pd_write(b, &v, 8) != 0) goto nomem;
         return 0;
     }
-    if (PyFloat_Check(obj)) {
+    if (PyFloat_CheckExact(obj)) {
         double d = PyFloat_AS_DOUBLE(obj);
         if (pd_write(b, "D", 1) != 0 || pd_write(b, &d, 8) != 0) goto nomem;
         return 0;
     }
-    if (PyUnicode_Check(obj)) {
+    if (PyUnicode_CheckExact(obj)) {
         Py_ssize_t n = 0;
         const char *s = PyUnicode_AsUTF8AndSize(obj, &n);
         if (s == NULL) {
@@ -305,58 +391,32 @@ static int pd_encode(PyObject *obj, pd_buf *b, char *err, size_t errlen,
             pd_write(b, s, (size_t)n) != 0) goto nomem;
         return 0;
     }
-    if (PyList_Check(obj) || PyTuple_Check(obj)) {
-        Py_ssize_t n = PySequence_Size(obj);
-        if (pd_write(b, "L", 1) != 0 || pd_write_u32(b, (uint32_t)n) != 0)
-            goto nomem;
-        for (Py_ssize_t i = 0; i < n; i++) {
-            PyObject *item = PySequence_GetItem(obj, i); /* new ref */
-            if (item == NULL) {
-                PyErr_Clear();
-                snprintf(err, errlen, "sequence item unavailable");
-                return -1;
-            }
-            int rc = pd_encode(item, b, err, errlen, depth + 1);
-            Py_DECREF(item);
-            if (rc != 0) return -1;
-        }
-        return 0;
+    if (PyList_CheckExact(obj) || PyTuple_CheckExact(obj)) {
+        return pd_encode_items(obj, b, err, errlen, depth);
     }
-    if (PyDict_Check(obj)) {
-        Py_ssize_t n = PyDict_Size(obj);
-        if (pd_write(b, "M", 1) != 0 || pd_write_u32(b, (uint32_t)n) != 0)
-            goto nomem;
-        PyObject *key, *value;
-        Py_ssize_t pos = 0;
-        while (PyDict_Next(obj, &pos, &key, &value)) {
-            if (!PyUnicode_Check(key)) {
-                snprintf(err, errlen,
-                         "dict keys must be str at the plain-data boundary "
-                         "(got %.100s)", Py_TYPE(key)->tp_name);
-                return -1;
-            }
-            if (pd_encode(key, b, err, errlen, depth + 1) != 0) return -1;
-            if (pd_encode(value, b, err, errlen, depth + 1) != 0) return -1;
-        }
-        return 0;
+    if (PyDict_CheckExact(obj)) {
+        return pd_encode_dict(obj, b, err, errlen, depth);
     }
     /* Type name only — never the value. */
     snprintf(err, errlen,
              "type %.100s cannot cross the plain-data boundary "
-             "(allowed: None, bool, int, float, str, list, dict)",
+             "(allowed: None, bool, int, float, str, list, dict; "
+             "not their subclasses)",
              Py_TYPE(obj)->tp_name);
     return -1;
 
 nomem:
-    snprintf(err, errlen, "plain-data buffer limit exceeded (%u bytes)",
-             PD_MAX_BYTES);
-    return -1;
+    return pd_encode_nomem(err, errlen);
 }
 
 /* Decode one value from *p (advancing it) into a NEW object owned by the
  * CURRENTLY ACTIVE interpreter. Returns NULL with a Python exception set
- * on malformed input (which would indicate a bug, not user error). */
-static PyObject *pd_decode(const uint8_t **p, const uint8_t *end) {
+ * on malformed input (which would indicate a bug, not user error). The
+ * decoder keeps its own depth limit and reads no count larger than the
+ * bytes left could hold, whatever the encoder wrote. */
+static PyObject *pd_decode(const uint8_t **p, const uint8_t *end,
+                           int depth) {
+    if (depth > PD_MAX_DEPTH) goto corrupt;
     if (*p >= end) goto corrupt;
     uint8_t tag = *(*p)++;
     switch (tag) {
@@ -396,10 +456,11 @@ static PyObject *pd_decode(const uint8_t **p, const uint8_t *end) {
         if (end - *p < 4) goto corrupt;
         memcpy(&n, *p, 4);
         *p += 4;
+        if ((size_t)(end - *p) < n) goto corrupt; /* >= 1 byte per item */
         PyObject *list = PyList_New((Py_ssize_t)n);
         if (list == NULL) return NULL;
         for (uint32_t i = 0; i < n; i++) {
-            PyObject *item = pd_decode(p, end);
+            PyObject *item = pd_decode(p, end, depth + 1);
             if (item == NULL) {
                 Py_DECREF(list);
                 return NULL;
@@ -413,11 +474,12 @@ static PyObject *pd_decode(const uint8_t **p, const uint8_t *end) {
         if (end - *p < 4) goto corrupt;
         memcpy(&n, *p, 4);
         *p += 4;
+        if ((size_t)(end - *p) / 2 < n) goto corrupt; /* >= 2 bytes each */
         PyObject *dict = PyDict_New();
         if (dict == NULL) return NULL;
         for (uint32_t i = 0; i < n; i++) {
-            PyObject *key = pd_decode(p, end);
-            PyObject *value = key ? pd_decode(p, end) : NULL;
+            PyObject *key = pd_decode(p, end, depth + 1);
+            PyObject *value = key ? pd_decode(p, end, depth + 1) : NULL;
             if (key == NULL || value == NULL) {
                 Py_XDECREF(key);
                 Py_XDECREF(value);
@@ -671,7 +733,7 @@ static PyObject *sandbox_rpc(PyObject *self, PyObject *args,
     pd_buf resp = {0};
     {
         const uint8_t *p = req.buf;
-        PyObject *kw_main = pd_decode(&p, req.buf + req.len);
+        PyObject *kw_main = pd_decode(&p, req.buf + req.len, 0);
         PyObject *result = NULL;
         if (kw_main == NULL) {
             capture_error_text(errtext, sizeof(errtext));
@@ -709,7 +771,7 @@ static PyObject *sandbox_rpc(PyObject *self, PyObject *args,
     }
 
     const uint8_t *p = resp.buf;
-    PyObject *out = pd_decode(&p, resp.buf + resp.len);
+    PyObject *out = pd_decode(&p, resp.buf + resp.len, 0);
     free(resp.buf);
     return out;
 }
@@ -1008,7 +1070,7 @@ static PyObject *sandbox_call(PyObject *self, PyObject *args) {
     if (kwargs == Py_None) {
         kwargs = NULL;
     }
-    if (kwargs != NULL && !PyDict_Check(kwargs)) {
+    if (kwargs != NULL && !PyDict_CheckExact(kwargs)) {
         PyErr_SetString(PyExc_TypeError, "kwargs must be a dict or None");
         return NULL;
     }
@@ -1058,7 +1120,7 @@ static PyObject *sandbox_call(PyObject *self, PyObject *args) {
         }
         else {
             const uint8_t *p = req.buf;
-            PyObject *kw_sub = pd_decode(&p, req.buf + req.len);
+            PyObject *kw_sub = pd_decode(&p, req.buf + req.len, 0);
             PyObject *empty = kw_sub ? PyTuple_New(0) : NULL;
             PyObject *result =
                 empty ? PyObject_Call(func, empty, kw_sub) : NULL;
@@ -1090,7 +1152,7 @@ static PyObject *sandbox_call(PyObject *self, PyObject *args) {
     }
 
     const uint8_t *p = resp.buf;
-    PyObject *out = pd_decode(&p, resp.buf + resp.len);
+    PyObject *out = pd_decode(&p, resp.buf + resp.len, 0);
     free(resp.buf);
     return out;
 }
