@@ -655,6 +655,10 @@ unsafe extern "C" fn ic_performance_counter(
     }
 }
 
+/// The most random bytes one call gives: filling more would take a large
+/// part of a message's instructions.
+const MAX_RANDOM_BYTES: usize = 64 * 1024 * 1024;
+
 /// ic.random_bytes(n) -> bytes from the canister's cryptographic random
 /// generator, seeded with raw_rand just after init and post_upgrade; it
 /// raises RuntimeError until then. os.urandom, secrets and uuid4 draw here.
@@ -678,12 +682,21 @@ unsafe extern "C" fn ic_random_bytes(
         )
         .raise();
     }
-    let mut buf = vec![0u8; n];
-    ic_wasi_polyfill::__ic_custom_random_get(buf.as_mut_ptr(), n);
-    match PyObjectRef::from_bytes(&buf) {
-        Ok(obj) => obj.into_ptr(),
-        Err(_) => core::ptr::null_mut(),
+    if n > MAX_RANDOM_BYTES {
+        return basilisk_cpython::PyError::new(
+            "ValueError",
+            &format!("random_bytes: at most {} bytes at a time", MAX_RANDOM_BYTES),
+        )
+        .raise();
     }
+    // CPython allocates the bytes, raising MemoryError when it cannot, and
+    // the generator fills them in place.
+    let bytes = ffi::PyBytes_FromStringAndSize(core::ptr::null(), n as ffi::Py_ssize_t);
+    if bytes.is_null() {
+        return core::ptr::null_mut();
+    }
+    ic_wasi_polyfill::__ic_custom_random_get(ffi::PyBytes_AsString(bytes) as *mut u8, n);
+    bytes
 }
 
 unsafe extern "C" fn ic_print(

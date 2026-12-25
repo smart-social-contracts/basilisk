@@ -1,9 +1,10 @@
 """Integration tests for tests/fixtures/randomness — random number generation in canister."""
 
+import json
 import re
 import time
 import pytest
-from .conftest import deploy_example, call_canister, EXAMPLES_DIR
+from .conftest import deploy_example, call_canister, parse_candid_text, EXAMPLES_DIR
 import os
 
 EXAMPLE = "randomness"
@@ -65,3 +66,13 @@ def test_uuid4_is_a_version_4_uuid(canister):
 def test_system_random_is_a_float_in_range(canister):
     m = re.search(r"([\d.]+)", call_once_seeded(canister, "system_random"))
     assert m is not None and 0 <= float(m.group(1)) < 1
+
+
+def test_nothing_random_is_handed_out_in_a_sandbox(canister):
+    raw = call_once_seeded(canister, "randomness_in_a_sandbox")
+    outcomes = json.loads(parse_candid_text(raw).encode().decode("unicode_escape"))
+    assert outcomes and all(outcome.startswith("raised") for outcome in outcomes.values()), outcomes
+
+
+def test_urandom_refuses_a_size_too_large(canister):
+    assert "ValueError,OverflowError" in call_once_seeded(canister, "urandom_too_large")

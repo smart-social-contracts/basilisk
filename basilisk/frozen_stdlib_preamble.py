@@ -28,6 +28,8 @@ def _canister_random_bytes(n):
     generator, which is seeded with raw_rand just after init and
     post_upgrade. Until then it raises RuntimeError, rather than give
     bytes anyone could foresee."""
+    if n < 0:
+        raise ValueError("negative argument not allowed")
     import _basilisk_ic
     return _basilisk_ic.random_bytes(n)
 
@@ -2869,11 +2871,11 @@ del _register_math
 
 # --- frozen stdlib: secrets module ---
 def _register_secrets():
-    def token_bytes(nbytes=32):
-        return _canister_random_bytes(nbytes)
-    def token_hex(nbytes=32):
+    def token_bytes(nbytes=None):
+        return _canister_random_bytes(32 if nbytes is None else nbytes)
+    def token_hex(nbytes=None):
         return token_bytes(nbytes).hex()
-    def token_urlsafe(nbytes=32):
+    def token_urlsafe(nbytes=None):
         import base64 as _b64
         encoded = _b64.b64encode(token_bytes(nbytes)).translate(bytes.maketrans(b'+/', b'-_'))
         return encoded.rstrip(b'=').decode('ascii')

@@ -1,3 +1,4 @@
+import json
 import os
 import random
 import secrets
@@ -48,3 +49,55 @@ def uuid4() -> text:
 @update
 def system_random() -> float64:
     return random.SystemRandom().random()
+
+
+# In a sandbox there is no canister generator. Each attempt reports what it
+# gave or what it raised, so the test can see that nothing hands out a stub
+# or fixed bytes in place of random ones.
+_SANDBOX_PROBE = """
+def probe():
+    out = {}
+
+    def attempt(label, action):
+        try:
+            out[label] = repr(action())
+        except BaseException as e:
+            out[label] = "raised " + type(e).__name__
+
+    def imported(name):
+        return __import__(name).__name__
+
+    attempt("import random", lambda: imported("random"))
+    attempt("random.Random().random()", lambda: __import__("random").Random().random())
+    attempt("import uuid", lambda: imported("uuid"))
+    attempt("uuid.uuid4()", lambda: str(__import__("uuid").uuid4()))
+    attempt("secrets.token_hex(4)", lambda: __import__("secrets").token_hex(4))
+    attempt("os.urandom(4)", lambda: __import__("os").urandom(4))
+    return out
+"""
+
+
+@update
+def randomness_in_a_sandbox() -> text:
+    import _basilisk_sandbox as sb
+
+    content_hash = sb.sha256(_SANDBOX_PROBE)
+    sb.approve_hash(content_hash)
+    handle = sb.spawn_subinterpreter(_SANDBOX_PROBE, content_hash)
+    try:
+        return json.dumps(sb.call_in_subinterpreter(handle, "probe", {}), sort_keys=True)
+    finally:
+        sb.close_subinterpreter(handle)
+
+
+@update
+def urandom_too_large() -> text:
+    """What os.urandom raises for more than it gives at a time, and for more than the address space."""
+    raised = []
+    for n in (100 * 2**20, 2**40):
+        try:
+            os.urandom(n)
+            raised.append("returned")
+        except Exception as e:
+            raised.append(type(e).__name__)
+    return ",".join(raised)

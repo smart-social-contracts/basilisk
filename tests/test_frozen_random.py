@@ -96,3 +96,18 @@ def test_nothing_is_drawn_before_the_generator_is_seeded(frozen, draw):
     frozen.generator.seeded = False
     with pytest.raises(RuntimeError):
         draw(frozen)
+
+
+@pytest.mark.parametrize("token", ["token_bytes", "token_hex", "token_urlsafe"])
+def test_secrets_take_none_as_the_default_size(frozen, token):
+    getattr(frozen.secrets, token)(None)
+    assert frozen.generator.drawn == 32
+
+
+def test_urandom_refuses_a_negative_size():
+    tree = ast.parse(open(PREAMBLE).read())
+    function = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_canister_random_bytes")
+    namespace = {}
+    exec(compile(ast.Module(body=[function], type_ignores=[]), PREAMBLE, "exec"), namespace)
+    with pytest.raises(ValueError):
+        namespace["_canister_random_bytes"](-1)
