@@ -36,3 +36,6 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
   that holds itself (`child: Opt["Node"]`) lost everything below its 8th level, and the recursive `Value` in a realm's
   GGG replies lost what lay deeper than about 4 to 8 levels, depending on the method. A canister that stored or
   forwarded such a value may hold it without those levels.
+- `json.loads` reads a surrogate pair (`"\ud83d\ude00"`, which is how Python's `json.dumps` writes an emoji) as the one
+  character it stands for. It gave two lone surrogates, so the text had two characters, and returning or sending it
+  trapped. A lone surrogate stays, as in CPython; a `\u` escape without four hex digits is a `JSONDecodeError`.

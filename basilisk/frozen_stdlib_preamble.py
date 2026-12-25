@@ -473,6 +473,14 @@ def _register_json():
                 f"Object of type {type(o).__name__} is not JSON serializable")
         return _e(obj)
 
+    _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+    def _hex4(s, idx):
+        h = s[idx:idx + 4]
+        if len(h) < 4 or not all(c in _HEX_DIGITS for c in h):
+            raise JSONDecodeError("Invalid \\uXXXX escape")
+        return int(h, 16)
+
     def _parse_string(s, idx, n):
         parts = []
         while idx < n:
@@ -493,11 +501,17 @@ def _register_json():
                 elif esc == 'r': parts.append('\r')
                 elif esc == 't': parts.append('\t')
                 elif esc == 'u':
-                    h = s[idx + 1:idx + 5]
-                    if len(h) < 4:
-                        raise JSONDecodeError("Truncated \\uXXXX escape")
-                    parts.append(chr(int(h, 16)))
+                    code = _hex4(s, idx + 1)
                     idx += 4
+                    # A surrogate pair, as JSON writes a character above
+                    # U+FFFF, is that one character; a lone surrogate stays,
+                    # as in CPython's json.
+                    if 0xD800 <= code <= 0xDBFF and s[idx + 1:idx + 3] == '\\u':
+                        low = _hex4(s, idx + 3)
+                        if 0xDC00 <= low <= 0xDFFF:
+                            code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                            idx += 6
+                    parts.append(chr(code))
                 else:
                     parts.append(esc)
                 idx += 1
