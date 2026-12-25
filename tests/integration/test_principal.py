@@ -100,8 +100,9 @@ def test_principal_from_str_keeps_any_text(canister):
 
 @pytest.mark.parametrize("text,result", [
     ("2vxsx-fae", "sent whole"),
+    ("2VXSX-FAE", "sent whole"),
     ('aaaaa-aa"', "refused"),
-    ("2VXSX-FAE", "refused"),
+    ("2vxsxfae", "refused"),
     ("aaaaaaa", "refused"),
 ])
 def test_call_text_writes_only_canonical_principals(canister, text, result):
@@ -127,6 +128,11 @@ def test_call_with_a_canonical_principal_is_sent(canister):
     assert parse_candid_text(raw) == "called"
 
 
+def test_call_with_principal_text_in_capitals_is_sent(canister):
+    raw = call_canister(canister, "call_with_principal_text", '("2VXSX-FAE")', example_dir=EXAMPLE_DIR, update=True)
+    assert parse_candid_text(raw) == "called"
+
+
 def test_call_with_other_principal_text_is_refused(canister):
-    err = call_canister_expect_trap(canister, "call_with_principal_text", '("2VXSX-FAE")', example_dir=EXAMPLE_DIR)
+    err = call_canister_expect_trap(canister, "call_with_principal_text", '("2vxsxfae")', example_dir=EXAMPLE_DIR)
     assert "Failed to encode the call's arguments to Candid" in err

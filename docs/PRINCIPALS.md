@@ -27,6 +27,6 @@ anonymous principal, though its `.bytes` are the same.
 
 The arguments of a call to another canister go out from their declared Candid types when the service declares them
 (as the ICRC, XRC and management canister classes in `basilisk.canisters` do). Otherwise, and when that encoding fails,
-they are written in Candid text, which writes a principal only in its canonical text. A principal with other text, or
-with more than 29 bytes, makes the call fail with "Failed to encode the call's arguments to Candid", which ends the
-message. To refuse a caller's bad text with an error of your own, check it with `from_text` before the call.
+they are written in Candid text, which writes a principal only in its canonical text. Text in capitals is written in
+lowercase, since Candid reads principal text in either case. A principal with other text, or with more than 29 bytes,
+makes the call fail with "Failed to encode the call's arguments to Candid", which ends the message. To refuse a caller's bad text with an error of your own, check it with `from_text` before the call.

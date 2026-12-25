@@ -142,8 +142,11 @@ class TestNamesAndPrincipals(unittest.TestCase):
         self.assertEqual(_to_candid_text(Principal.from_str("2vxsx-fae")), 'principal "2vxsx-fae"')
         self.assertEqual(_to_candid_text(Principal(b"\x04")), 'principal "2vxsx-fae"')
 
+    def test_principal_text_in_capitals_is_written_in_lowercase(self):
+        self.assertEqual(_to_candid_text(Principal.from_str("2VXSX-FAE")), 'principal "2vxsx-fae"')
+
     def test_other_principal_text_is_refused(self):
-        for p in (Principal.from_str('aaaaa-aa"'), Principal.from_str("2VXSX-FAE"), Principal(bytes(30))):
+        for p in (Principal.from_str('aaaaa-aa"'), Principal.from_str("2vxsxfae"), Principal(bytes(30))):
             with self.assertRaises(ValueError):
                 _to_candid_text(p)
             with self.assertRaises(ValueError):

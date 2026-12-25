@@ -1118,8 +1118,12 @@ def _candid_label(k):
     return _candid_text_literal(k)
 
 def _candid_principal_text(p):
-    """The principal's text, which must be canonical (see Principal.from_text)."""
+    """The principal's canonical text. Candid reads principal text in either
+    letter case, so capitals are written in lowercase; any other text raises
+    ValueError (see Principal.from_text)."""
     text = p.to_str()
+    if isinstance(text, str) and text.isascii():
+        text = text.lower()
     Principal._bytes_of_text(text)
     return text
 

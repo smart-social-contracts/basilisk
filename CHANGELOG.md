@@ -71,8 +71,8 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
 - The arguments of a call to another canister that has no declared argument types are written in Candid text with
   every name quoted: a record field, a variant case and a func's method name each stay one label or one text,
   whatever characters they hold, and a field named like a keyword (`type`) can be sent. A principal goes out only in
-  its canonical text: other text, or more than 29 bytes, makes the call fail ("Failed to encode the call's arguments
-  to Candid") instead of being written as given. A value of a type the text encoding does not know raises
+  its canonical text (text in capitals, which Candid also reads, is written in lowercase): other text, or more than 29
+  bytes, makes the call fail ("Failed to encode the call's arguments to Candid") instead of being written as given. A value of a type the text encoding does not know raises
   `TypeError` there; it used to be written as `str()` of the value.
 - The build stops with an error that names the method for a guard the canister would not run: a `guard=` that is not
   the plain name of a function (`guard=auth.only_owner`, `guard=require("admin")`), decorator arguments passed with

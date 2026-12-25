@@ -132,7 +132,7 @@ def text_path_principal(principal_text: str) -> str:
     if raw == "refused":
         return raw
     try:
-        id_bytes = Principal.from_text(principal_text).bytes
+        id_bytes = Principal.from_text(principal_text.lower()).bytes
     except ValueError:
         return "other"
     expected = b"DIDL\x00\x01\x68\x01" + _leb(len(id_bytes)) + id_bytes
