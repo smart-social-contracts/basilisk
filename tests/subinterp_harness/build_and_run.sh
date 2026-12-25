@@ -17,7 +17,15 @@ OUT_DIR="${HARNESS_DIR}/out"
 
 if [ ! -f "${BUILD_DIR}/libpython3.13.a" ]; then
     echo "error: host libpython3.13.a not found at ${BUILD_DIR}" >&2
-    echo "Build the host CPython first (configure && make in builddir/build)." >&2
+    echo "Build the host CPython first (configure --without-pymalloc && make" >&2
+    echo "in builddir/build)." >&2
+    exit 2
+fi
+# Like the wasm build: the sandbox's memory cap needs CPython's allocators
+# on malloc, and spawn refuses otherwise.
+if grep -q '^#define WITH_PYMALLOC' "${BUILD_DIR}/pyconfig.h"; then
+    echo "error: the host CPython in ${BUILD_DIR} uses pymalloc;" >&2
+    echo "configure it --without-pymalloc, as build_cpython_wasm.sh does." >&2
     exit 2
 fi
 

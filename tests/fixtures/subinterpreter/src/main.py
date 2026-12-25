@@ -6,7 +6,7 @@ integration test can assert on exact outcomes without a trap hiding detail.
 
 import _basilisk_sandbox as sb
 
-from basilisk import update, Vec
+from basilisk import ic, nat64, update, Vec
 from basilisk.sandbox import (
     BudgetExceeded,
     DictCommitter,
@@ -938,7 +938,39 @@ def test_sandbox_hardening() -> Vec[str]:
     finally:
         sb.close_subinterpreter(hd)
 
+    src = ("kept = None\n"
+           "def hold(n):\n"
+           "    global kept\n"
+           "    kept = bytearray(n * 1024 * 1024)\n")
+    h = sb.sha256(src)
+    sb.approve_hash(h)
+    hd = sb.spawn_subinterpreter(src, h, "", (), None, 10_000_000,
+                                 8 * 1024 * 1024)
+    try:
+        sb.call_in_subinterpreter(hd, "hold", {"n": 4})
+        _refused(results, "a sandbox holds no more than its memory cap",
+                 lambda: sb.call_in_subinterpreter(hd, "hold", {"n": 16}),
+                 "MemoryError")
+    finally:
+        sb.close_subinterpreter(hd)
+
     return results
+
+
+@update
+def main_workload_instructions() -> nat64:
+    """Instructions a fixed main-interpreter workload takes, for comparing
+    the cost of the sandbox's allocator wrapper (installed at the first
+    spawn): call it on a fresh canister, spawn once, and call it again."""
+    start = ic.performance_counter(0)
+    rows = [{"id": str(i), "n": i, "tags": [str(i % 7)] * 3}
+            for i in range(20_000)]
+    index = {row["id"]: row for row in rows}
+    total = sum(index[str(i)]["n"] for i in range(0, 20_000, 3))
+    text = "".join(row["id"] for row in rows[:5_000])
+    del rows, index
+    assert total > 0 and text
+    return ic.performance_counter(0) - start
 
 
 @update

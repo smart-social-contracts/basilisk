@@ -11,7 +11,8 @@
  *                        context_id: str = "",
  *                        allowed_actions: Sequence[str] = (),
  *                        rpc_handler: Callable | None = None,
- *                        budget: int = 10_000_000) -> int
+ *                        budget: int = 10_000_000,
+ *                        memory_limit: int = 64 MiB) -> int
  *       Verifies sha256(source_code) == content_hash AND that content_hash is
  *       in the approved-hash registry, then creates an isolated
  *       subinterpreter, minimally bootstraps it (sys.path = [], rpc()
@@ -31,6 +32,10 @@
  *       metering of the code's run (host-only choice); the teardown is
  *       always metered, with a small budget of its own. The main
  *       interpreter is never metered.
+ *       memory_limit caps the bytes the sandbox's code holds at once
+ *       (CPython's MEM and OBJ allocator domains); past it an allocation
+ *       fails with MemoryError. memory_limit=0 lifts the cap (host-only
+ *       choice).
  *
  *   close_subinterpreter(handle: int) -> None
  *       Tears down the subinterpreter: its finalizers run metered and
@@ -79,6 +84,7 @@
  */
 
 #include "Python.h"
+#include <malloc.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -250,6 +256,14 @@ extern void _PyGC_Unfreeze(PyInterpreterState *interp);
  * Py_EndInterpreter runs are sandboxed code too. A teardown that runs no
  * sandbox hooks uses next to none of it. */
 #define SANDBOX_TEARDOWN_BUDGET 100000ULL
+
+/* Default cap on the memory a sandbox's code holds at once. */
+#define SANDBOX_DEFAULT_MEMORY (64ULL * 1024 * 1024)
+
+/* What a sandbox's teardown may allocate on top of what it holds then:
+ * CPython's own finalization allocates a little; a finalizer that tries
+ * more gets MemoryError. */
+#define SANDBOX_TEARDOWN_MEMORY ((size_t)8 * 1024 * 1024)
 
 #define PD_MAX_DEPTH 32
 #define PD_MAX_BYTES (4u * 1024u * 1024u)
@@ -543,6 +557,133 @@ corrupt:
 }
 
 /* ------------------------------------------------------------------ */
+/* Memory cap                                                          */
+/*                                                                     */
+/* The MEM and OBJ allocator domains are wrapped once, at the first    */
+/* spawn. While a sandbox is active, each block allocated is charged   */
+/* to it by its usable size and released when freed; past the cap an   */
+/* allocation fails and CPython raises MemoryError. Which sandbox is   */
+/* active is known exactly, because every thread-state swap goes       */
+/* through activate_sandbox()/activate_main() below. With the main     */
+/* interpreter active the wrapper checks one pointer and calls on.     */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    size_t used;  /* bytes of the blocks the sandbox holds */
+    size_t limit; /* SIZE_MAX: not capped (creation, or memory_limit=0) */
+} sandbox_memory;
+
+static sandbox_memory *active_memory = NULL; /* NULL: main is active */
+static PyMemAllocatorEx base_mem_allocator, base_obj_allocator;
+static int memory_cap_installed = 0;
+
+static int memory_fits(const sandbox_memory *m, size_t size) {
+    return size <= m->limit && m->used <= m->limit - size;
+}
+
+static void memory_charge(sandbox_memory *m, void *block) {
+    if (block != NULL) {
+        m->used += malloc_usable_size(block);
+    }
+}
+
+/* The count never goes below zero: a block the sandbox did not allocate
+ * (none should reach it) releases nothing it was not charged. */
+static void memory_release(sandbox_memory *m, void *block) {
+    if (block != NULL) {
+        size_t n = malloc_usable_size(block);
+        m->used = n < m->used ? m->used - n : 0;
+    }
+}
+
+static void *capped_malloc(void *ctx, size_t size) {
+    PyMemAllocatorEx *base = ctx;
+    sandbox_memory *m = active_memory;
+    if (m == NULL) {
+        return base->malloc(base->ctx, size);
+    }
+    if (!memory_fits(m, size)) {
+        return NULL;
+    }
+    void *block = base->malloc(base->ctx, size);
+    memory_charge(m, block);
+    return block;
+}
+
+static void *capped_calloc(void *ctx, size_t nelem, size_t elsize) {
+    PyMemAllocatorEx *base = ctx;
+    sandbox_memory *m = active_memory;
+    if (m == NULL) {
+        return base->calloc(base->ctx, nelem, elsize);
+    }
+    if (elsize != 0 && nelem > SIZE_MAX / elsize) {
+        return NULL;
+    }
+    if (!memory_fits(m, nelem * elsize)) {
+        return NULL;
+    }
+    void *block = base->calloc(base->ctx, nelem, elsize);
+    memory_charge(m, block);
+    return block;
+}
+
+static void *capped_realloc(void *ctx, void *ptr, size_t size) {
+    PyMemAllocatorEx *base = ctx;
+    sandbox_memory *m = active_memory;
+    if (m == NULL) {
+        return base->realloc(base->ctx, ptr, size);
+    }
+    size_t old = ptr != NULL ? malloc_usable_size(ptr) : 0;
+    sandbox_memory others = {old < m->used ? m->used - old : 0, m->limit};
+    if (!memory_fits(&others, size)) {
+        return NULL;
+    }
+    void *block = base->realloc(base->ctx, ptr, size);
+    if (block != NULL) {
+        m->used = others.used;
+        memory_charge(m, block);
+    }
+    return block;
+}
+
+static void capped_free(void *ctx, void *ptr) {
+    PyMemAllocatorEx *base = ctx;
+    if (active_memory != NULL) {
+        memory_release(active_memory, ptr);
+    }
+    base->free(base->ctx, ptr);
+}
+
+/* The cap charges a block by malloc_usable_size(), so both domains must
+ * allocate with malloc itself, as CPython built --without-pymalloc does
+ * (the canister's build); spawn refuses otherwise. */
+static int ensure_memory_cap(void) {
+    if (memory_cap_installed) {
+        return 0;
+    }
+    PyMemAllocatorEx raw;
+    PyMem_GetAllocator(PYMEM_DOMAIN_RAW, &raw);
+    PyMem_GetAllocator(PYMEM_DOMAIN_MEM, &base_mem_allocator);
+    PyMem_GetAllocator(PYMEM_DOMAIN_OBJ, &base_obj_allocator);
+    if (base_mem_allocator.malloc != raw.malloc ||
+        base_obj_allocator.malloc != raw.malloc) {
+        PyErr_SetString(PyExc_RuntimeError,
+                        "refusing to spawn: the sandbox memory cap needs "
+                        "CPython's allocators on malloc (a build "
+                        "--without-pymalloc)");
+        return -1;
+    }
+    PyMemAllocatorEx mem = {&base_mem_allocator, capped_malloc,
+                            capped_calloc, capped_realloc, capped_free};
+    PyMemAllocatorEx obj = {&base_obj_allocator, capped_malloc,
+                            capped_calloc, capped_realloc, capped_free};
+    PyMem_SetAllocator(PYMEM_DOMAIN_MEM, &mem);
+    PyMem_SetAllocator(PYMEM_DOMAIN_OBJ, &obj);
+    memory_cap_installed = 1;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* Handle table                                                        */
 /* ------------------------------------------------------------------ */
 
@@ -578,9 +719,22 @@ typedef struct {
     int in_rpc; /* re-entrancy guard */
     int closing; /* set for the teardown: rpc() refuses from then on */
     uint64_t budget; /* the spawn's budget; 0 = unmetered */
+    sandbox_memory memory; /* what its code holds, and its cap */
 } sandbox_handle;
 
 static sandbox_handle sandbox_handles[SANDBOX_MAX_HANDLES];
+
+/* Every thread-state swap of this module, so the memory cap always knows
+ * whose allocations follow. */
+static void activate_sandbox(sandbox_handle *h) {
+    PyThreadState_Swap(h->tstate);
+    active_memory = &h->memory;
+}
+
+static void activate_main(PyThreadState *main_ts) {
+    PyThreadState_Swap(main_ts);
+    active_memory = NULL;
+}
 
 static int action_is_allowed(const sandbox_handle *h, const char *action) {
     for (int i = 0; i < h->n_allowed_actions; i++) {
@@ -821,8 +975,9 @@ static void capture_error_text(char *buf, size_t buflen) {
  * Safe to call with either the subinterpreter or main active. */
 static void teardown_handle(sandbox_handle *h, PyThreadState *main_ts) {
     if (PyThreadState_Get() != h->tstate) {
-        PyThreadState_Swap(h->tstate);
+        activate_sandbox(h);
     }
+    active_memory = &h->memory;
     /* Finalization runs sandboxed code (__del__, atexit and weakref
      * callbacks). It cannot call the host, and the meter stays on until
      * the interpreter is gone, with a budget of its own. The meter's
@@ -833,11 +988,19 @@ static void teardown_handle(sandbox_handle *h, PyThreadState *main_ts) {
     /* Frozen objects go back to the collector, so that finalization frees
      * them with the rest. */
     _PyGC_Unfreeze(PyThreadState_GetInterpreter(h->tstate));
+    /* The cap holds through the teardown, widened by what CPython's own
+     * finalization needs. */
+    if (h->memory.limit != SIZE_MAX) {
+        size_t held = h->memory.used > h->memory.limit ? h->memory.used
+                                                       : h->memory.limit;
+        h->memory.limit = held < SIZE_MAX - SANDBOX_TEARDOWN_MEMORY
+                              ? held + SANDBOX_TEARDOWN_MEMORY : SIZE_MAX;
+    }
     Py_XDECREF(h->globals);
     h->globals = NULL;
     Py_EndInterpreter(h->tstate);
     /* Py_EndInterpreter leaves no current thread state. */
-    PyThreadState_Swap(main_ts);
+    activate_main(main_ts);
     /* The rpc handler is a MAIN-interpreter object: release it with main
      * active (we just swapped). */
     Py_XDECREF(h->rpc_handler);
@@ -946,7 +1109,7 @@ static PyObject *sandbox_rpc(PyObject *self, PyObject *args,
 
     /* --- Cross to the MAIN interpreter --- */
     h->in_rpc = 1;
-    PyThreadState_Swap(h->main_tstate);
+    activate_main(h->main_tstate);
 
     int failed = 0;
     pd_buf resp = {0};
@@ -983,7 +1146,7 @@ static PyObject *sandbox_rpc(PyObject *self, PyObject *args,
     }
 
     /* --- Back to the sandbox --- */
-    PyThreadState_Swap(h->tstate);
+    activate_sandbox(h);
     h->in_rpc = 0;
     free(req.buf);
 
@@ -1102,12 +1265,13 @@ static PyObject *sandbox_spawn(PyObject *self, PyObject *args) {
     PyObject *allowed_actions = NULL; /* sequence of str, or None */
     PyObject *rpc_handler = NULL;     /* callable, or None */
     unsigned long long budget = SANDBOX_DEFAULT_BUDGET;
+    unsigned long long memory_limit = SANDBOX_DEFAULT_MEMORY;
 
     /* "s" (not "s#"): rejects embedded NULs, so the bytes we hash are
      * exactly the bytes PyRun_String will execute. */
-    if (!PyArg_ParseTuple(args, "ss|sOOK", &source, &content_hash,
+    if (!PyArg_ParseTuple(args, "ss|sOOKK", &source, &content_hash,
                           &context_id, &allowed_actions, &rpc_handler,
-                          &budget)) {
+                          &budget, &memory_limit)) {
         return NULL;
     }
     size_t source_len = strlen(source);
@@ -1147,7 +1311,7 @@ static PyObject *sandbox_spawn(PyObject *self, PyObject *args) {
                         "approved-hash registry");
         return NULL;
     }
-    if (ensure_audit_hook() != 0) {
+    if (ensure_audit_hook() != 0 || ensure_memory_cap() != 0) {
         return NULL;
     }
 
@@ -1204,6 +1368,10 @@ static PyObject *sandbox_spawn(PyObject *self, PyObject *args) {
     h->in_rpc = 0;
     h->closing = 0;
     h->budget = (uint64_t)budget;
+    /* Fresh for every spawn: nothing is carried over from the handle's
+     * last sandbox. Charged, but not capped, while CPython creates the
+     * interpreter and spawn bootstraps it. */
+    h->memory = (sandbox_memory){0, SIZE_MAX};
 
     /* --- 3. Create the isolated subinterpreter --- */
     PyThreadState *main_ts = PyThreadState_Get();
@@ -1212,11 +1380,12 @@ static PyObject *sandbox_spawn(PyObject *self, PyObject *args) {
     PyInterpreterConfig config = sandbox_interp_config();
 
     sandbox_creating = 1;
+    active_memory = &h->memory;
     PyStatus status = Py_NewInterpreterFromConfig(&sub_ts, &config);
     sandbox_creating = 0;
     if (PyStatus_Exception(status)) {
         /* No interpreter was created; we are still on main. */
-        PyThreadState_Swap(main_ts);
+        activate_main(main_ts);
         Py_XDECREF(h->rpc_handler);
         h->rpc_handler = NULL;
         PyErr_Format(PyExc_RuntimeError,
@@ -1333,6 +1502,11 @@ static PyObject *sandbox_spawn(PyObject *self, PyObject *args) {
             return NULL;
         }
 
+        /* The cap applies from the first line of the sandbox's code. */
+        if (memory_limit != 0) {
+            h->memory.limit = memory_limit < SIZE_MAX ? (size_t)memory_limit
+                                                      : SIZE_MAX;
+        }
         PyObject *result = PyRun_String(source, Py_file_input,
                                         globals, globals);
         if (result == NULL) {
@@ -1351,7 +1525,7 @@ static PyObject *sandbox_spawn(PyObject *self, PyObject *args) {
     }
 
     /* --- 6. Back to the host interpreter --- */
-    PyThreadState_Swap(main_ts);
+    activate_main(main_ts);
     return PyLong_FromLong(idx);
 }
 
@@ -1438,7 +1612,7 @@ static PyObject *sandbox_call(PyObject *self, PyObject *args) {
     }
 
     /* --- Into the sandbox --- */
-    PyThreadState_Swap(h->tstate);
+    activate_sandbox(h);
 
     int failed = 0;
     pd_buf resp = {0};
@@ -1483,7 +1657,7 @@ static PyObject *sandbox_call(PyObject *self, PyObject *args) {
     }
 
     /* --- Back to main --- */
-    PyThreadState_Swap(h->main_tstate);
+    activate_main(h->main_tstate);
     free(req.buf);
 
     if (failed) {

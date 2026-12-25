@@ -1250,7 +1250,7 @@ int main(void) {
             /* A cycle the collector alone frees, then frozen. */
             "src = '''\n"
             "import gc\n"
-            "blob = [bytearray(64 * 1024 * 1024)]\n"
+            "blob = [bytearray(32 * 1024 * 1024)]\n"
             "blob.append(blob)\n"
             "del blob\n"
             "gc.freeze()\n"
@@ -1260,7 +1260,7 @@ int main(void) {
             "sb.close_subinterpreter(sb.spawn_subinterpreter(src, h))\n"
         ) == 0;
         size_t after = heap_in_use();
-        if (ok && after > before + 16 * 1024 * 1024) {
+        if (ok && after > before + 8 * 1024 * 1024) {
             printf("  %zu bytes still allocated after close\n",
                    after - before);
             ok = 0;
@@ -1291,6 +1291,77 @@ int main(void) {
         "sb.close_subinterpreter(hd)\n"
     ) == 0, "metering: a spent sandbox is reported as spent, whatever "
             "its exception says");
+
+    /* --- Memory cap: what a sandbox's code holds at once --- */
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        "MiB = 1024 * 1024\n"
+        "src = '''\n"
+        "kept = None\n"
+        "def try_hold(n):\n"
+        "    global kept\n"
+        "    try:\n"
+        "        kept = bytearray(n * 1024 * 1024)\n"
+        "    except MemoryError:\n"
+        "        return 'refused'\n"
+        "    return 'held'\n"
+        "def drop():\n"
+        "    global kept\n"
+        "    kept = None\n"
+        "'''\n"
+        "h = sb.sha256(src)\n"
+        "sb.approve_hash(h)\n"
+        "hd = sb.spawn_subinterpreter(src, h, '', (), None, 10**7, 8 * MiB)\n"
+        "assert sb.call_in_subinterpreter(hd, 'try_hold', {'n': 6}) == 'held'\n"
+        /* 6 MiB held, and 6 more asked for before the old block goes. */
+        "assert sb.call_in_subinterpreter(hd, 'try_hold', {'n': 6}) == 'refused'\n"
+        "sb.call_in_subinterpreter(hd, 'drop')\n"
+        "assert sb.call_in_subinterpreter(hd, 'try_hold', {'n': 6}) == 'held'\n"
+        "sb.close_subinterpreter(hd)\n"
+        /* memory_limit=0 lifts the cap; the main interpreter has none. */
+        "hd = sb.spawn_subinterpreter(src, h, '', (), None, 10**7, 0)\n"
+        "assert sb.call_in_subinterpreter(hd, 'try_hold', {'n': 32}) == 'held'\n"
+        "sb.close_subinterpreter(hd)\n"
+        "big = bytearray(64 * MiB)\n"
+        "del big\n"
+    ) == 0, "memory cap: a sandbox holds at most its cap; what it frees no "
+            "longer counts");
+
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        "MiB = 1024 * 1024\n"
+        /* Failed spawns leave no handle behind and carry no count. */
+        "big = 'blob = bytearray(16 * 1024 * 1024)\\n'\n"
+        "sb.approve_hash(sb.sha256(big))\n"
+        "for _ in range(10):\n"
+        "    try:\n"
+        "        sb.spawn_subinterpreter(big, sb.sha256(big), '', (), None,\n"
+        "                                10**7, 8 * MiB)\n"
+        "        raise AssertionError('16 MiB held under an 8 MiB cap')\n"
+        "    except RuntimeError as e:\n"
+        "        assert 'MemoryError' in str(e), e\n"
+        /* A finalizer that asks for more at teardown gets MemoryError,
+         * and the teardown still completes. */
+        "late = '''\n"
+        "class Late:\n"
+        "    def __del__(self):\n"
+        "        global again\n"
+        "        again = bytearray(64 * 1024 * 1024)\n"
+        "keep = Late()\n"
+        "held = bytearray(6 * 1024 * 1024)\n"
+        "'''\n"
+        "sb.approve_hash(sb.sha256(late))\n"
+        "for _ in range(10):\n"
+        "    sb.close_subinterpreter(sb.spawn_subinterpreter(\n"
+        "        late, sb.sha256(late), '', (), None, 10**7, 8 * MiB))\n"
+        "ok = 'blob = bytearray(6 * 1024 * 1024)\\n'\n"
+        "sb.approve_hash(sb.sha256(ok))\n"
+        "handles = [sb.spawn_subinterpreter(ok, sb.sha256(ok), '', (), None,\n"
+        "                                   10**7, 8 * MiB) for _ in range(8)]\n"
+        "for hd in handles:\n"
+        "    sb.close_subinterpreter(hd)\n"
+    ) == 0, "memory cap: failed spawns and capped teardowns leave every "
+            "handle clean");
 
 
     Py_Finalize();

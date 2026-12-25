@@ -71,6 +71,10 @@ _ACCESS_RANK = {"read": 1, "read_write": 2}
 #: deterministically in the interpreter's dispatch loop — never wall-clock).
 DEFAULT_BUDGET = 10_000_000
 
+#: Default cap on the bytes a sandbox's code holds at once; past it an
+#: allocation fails with MemoryError inside the sandbox.
+DEFAULT_MEMORY_LIMIT = 64 * 1024 * 1024
+
 
 class BudgetExceeded(Exception):
     """Host-side counterpart of the sandbox's BudgetExceeded.
@@ -153,7 +157,7 @@ def _reraise_budget(exc):
 
 
 def spawn_sandboxed(source_code, content_hash, capability, rpc_handler,
-                    budget=DEFAULT_BUDGET):
+                    budget=DEFAULT_BUDGET, memory_limit=DEFAULT_MEMORY_LIMIT):
     """Spawn a subinterpreter running ``source_code`` under ``capability``.
 
     ``rpc_handler(context_id, action, kwargs) -> plain data`` runs in the
@@ -168,6 +172,10 @@ def spawn_sandboxed(source_code, content_hash, capability, rpc_handler,
     it raises :class:`BudgetExceeded`. ``budget=0`` disables metering —
     a host-side decision only, never negotiable from inside the sandbox.
 
+    ``memory_limit`` caps the bytes the sandboxed code holds at once (an
+    allocation past it fails with MemoryError inside the sandbox);
+    ``memory_limit=0`` lifts the cap, again a host-side decision only.
+
     Returns the raw handle; close with
     ``_basilisk_sandbox.close_subinterpreter(handle)``.
     """
@@ -181,6 +189,7 @@ def spawn_sandboxed(source_code, content_hash, capability, rpc_handler,
             tuple(capability.get("allowed_actions", [])),
             rpc_handler,
             budget,
+            memory_limit,
         )
     except RuntimeError as exc:
         _reraise_budget(exc)
