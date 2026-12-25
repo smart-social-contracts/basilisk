@@ -1,5 +1,6 @@
 # IC Tests — Basilisk CDK runtime features (shell exec, filesystem, guards).
 # These run against a live canister on IC mainnet. The canister must already be deployed.
+# On the 0.15 line they run only by hand: no pull request and no other workflow starts them.
 # Toolkit-specific IC tests (tasks, wallet, fx, crypto, vetkeys) live in ic-basilisk-toolkit.
 
 name: IC Tests
@@ -12,7 +13,6 @@ concurrency:
     cancel-in-progress: true
 
 on:
-    pull_request:
     workflow_call:
     workflow_dispatch:
         inputs:
