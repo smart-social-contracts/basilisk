@@ -71,6 +71,7 @@ ALL_EXAMPLES = [
     "principal",
     "query",
     "randomness",
+    "recursive_values",
     "rejections",
     "service",
     "simple_erc20",

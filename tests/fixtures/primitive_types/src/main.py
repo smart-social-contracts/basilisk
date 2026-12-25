@@ -230,3 +230,8 @@ def get_empty() -> empty:
 def print_empty(empty: empty) -> empty:
     ic.print(type(empty))
     raise Exception('Anything you want')
+
+
+@query
+def nat8_from_nat16(n: nat16) -> nat8:
+    return n

@@ -233,7 +233,10 @@ unsafe extern "C" fn cedar_is_authorized(
         Ok(s) => s,
         Err(e) => return error(&format!("entities {e}")),
     };
-    let context_json = t.get_item(4).and_then(|o| o.extract_str().ok());
+    let context_json = match arg_opt_str(&t, 4) {
+        Ok(s) => s,
+        Err(e) => return error(&format!("context {e}")),
+    };
 
     LOADED.with(|l| {
         let borrowed = l.borrow();
@@ -307,7 +310,10 @@ unsafe extern "C" fn cedar_authorize_many(
         Ok(s) => s,
         Err(e) => return error(&format!("entities {e}")),
     };
-    let context_json = t.get_item(4).and_then(|o| o.extract_str().ok());
+    let context_json = match arg_opt_str(&t, 4) {
+        Ok(s) => s,
+        Err(e) => return error(&format!("context {e}")),
+    };
 
     let resources: Vec<String> = match serde_json::from_str(&resources_json) {
         Ok(v) => v,
@@ -379,6 +385,15 @@ fn arg_str(t: &basilisk_cpython::PyTuple, index: usize) -> Result<String, String
     match t.get_item(index) {
         None => Err("is missing".to_string()),
         Some(o) => o.extract_str().map_err(|_| "must be str".to_string()),
+    }
+}
+
+/// An optional str argument: absent or None is no value, any other type an error.
+fn arg_opt_str(t: &basilisk_cpython::PyTuple, index: usize) -> Result<Option<String>, String> {
+    match t.get_item(index) {
+        None => Ok(None),
+        Some(o) if o.is_none() => Ok(None),
+        Some(o) => o.extract_str().map(Some).map_err(|_| "must be str or None".to_string()),
     }
 }
 

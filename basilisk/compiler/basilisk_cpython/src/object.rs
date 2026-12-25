@@ -371,9 +371,23 @@ impl PyObjectRef {
         }
     }
 
-    /// Extract as bool (from Python bool).
-    pub fn extract_bool(&self) -> bool {
-        unsafe { ffi::PyObject_IsTrue(self.ptr) == 1 }
+    /// Extract as bool. Equivalent to `bool(obj)`; an error in `__bool__` is
+    /// returned, not read as False.
+    pub fn extract_bool(&self) -> Result<bool, PyError> {
+        match unsafe { ffi::PyObject_IsTrue(self.ptr) } {
+            -1 => Err(PyError::fetch()),
+            v => Ok(v == 1),
+        }
+    }
+
+    /// Extract as u128 (from a Python int, or an object with `__index__`).
+    pub fn extract_u128(&self) -> Result<u128, PyError> {
+        let index = unsafe { PyObjectRef::from_owned(ffi::PyNumber_Index(self.ptr)) }
+            .ok_or_else(PyError::fetch)?;
+        let digits = index.str_repr()?;
+        digits
+            .parse()
+            .map_err(|_| PyError::new("OverflowError", "int out of range for u128"))
     }
 
     /// Extract as byte vector (from Python bytes).

@@ -1101,15 +1101,15 @@ class _ServiceCall:
         # (needed for correct func type annotations, e.g. query on HTTP transforms)
         self._python_call_args = call_args if call_args else ()
         self._candid_arg_type = arg_type
-        # Also encode via text path as fallback
+        # Also encode via text path as fallback. None marks a failure, so the
+        # call is refused rather than sent with no arguments.
         if call_args:
             parts = [_to_candid_text(a, arg_type) for a in call_args]
             candid_text = f"({', '.join(parts)})"
             try:
                 raw_args = _basilisk_ic.candid_encode(candid_text)
             except Exception:
-                # Fallback: empty args
-                raw_args = b'DIDL\x00\x00'
+                raw_args = None
         else:
             raw_args = b'DIDL\x00\x00'
         # Keep original attributes for drive_generator / perform_service_call in method_dispatch.rs

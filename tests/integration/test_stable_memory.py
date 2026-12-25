@@ -58,3 +58,8 @@ def test_stable64_write_read_no_offset(canister):
     call_canister(canister, "stable64_write", "(0 : nat64, vec { 0 : nat8; 1 : nat8; 2 : nat8; 3 : nat8; 4 : nat8; 5 : nat8 })", example_dir=EXAMPLE_DIR)
     raw = call_canister(canister, "stable64_read", "(0 : nat64, 6 : nat64)", example_dir=EXAMPLE_DIR)
     assert "0" in raw and "5" in raw
+
+
+def test_stable64_read_length_beyond_address_space_is_an_error(canister):
+    err = call_canister_expect_trap(canister, "stable64_read", "(0 : nat64, 4_294_967_296 : nat64)", example_dir=EXAMPLE_DIR)
+    assert "out of range" in err

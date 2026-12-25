@@ -51,7 +51,7 @@ impl TryIntoPyObject for bool {
 
 impl TryFromPyObject for bool {
     fn try_from_py_object(obj: PyObjectRef) -> Result<Self, PyError> {
-        Ok(obj.extract_bool())
+        obj.extract_bool()
     }
 }
 
@@ -73,6 +73,10 @@ impl TryIntoPyObject for &str {
     }
 }
 
+fn out_of_range(type_name: &str) -> PyError {
+    PyError::new("OverflowError", &format!("int out of range for {}", type_name))
+}
+
 // Signed integers
 macro_rules! impl_signed_int {
     ($($ty:ty),*) => {
@@ -87,7 +91,7 @@ macro_rules! impl_signed_int {
             impl TryFromPyObject for $ty {
                 fn try_from_py_object(obj: PyObjectRef) -> Result<Self, PyError> {
                     let v = obj.extract_i64()?;
-                    Ok(v as $ty)
+                    <$ty>::try_from(v).map_err(|_| out_of_range(stringify!($ty)))
                 }
             }
         )*
@@ -110,7 +114,7 @@ macro_rules! impl_unsigned_int {
             impl TryFromPyObject for $ty {
                 fn try_from_py_object(obj: PyObjectRef) -> Result<Self, PyError> {
                     let v = obj.extract_u64()?;
-                    Ok(v as $ty)
+                    <$ty>::try_from(v).map_err(|_| out_of_range(stringify!($ty)))
                 }
             }
         )*

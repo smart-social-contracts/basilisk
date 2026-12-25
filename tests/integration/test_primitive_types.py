@@ -1,7 +1,7 @@
 """Integration tests for tests/fixtures/primitive_types — all Candid primitive types."""
 
 import pytest
-from .conftest import deploy_example, call_canister, parse_candid_text, EXAMPLES_DIR
+from .conftest import deploy_example, call_canister, call_canister_expect_trap, parse_candid_text, EXAMPLES_DIR
 import os
 import math
 
@@ -139,3 +139,13 @@ def test_get_null(canister):
 def test_get_reserved(canister):
     raw = call_canister(canister, "get_reserved", example_dir=EXAMPLE_DIR)
     assert "null" in raw or raw.strip() == "(null)"
+
+
+def test_nat8_result_in_range(canister):
+    result = parse_candid_text(call_canister(canister, "nat8_from_nat16", "(255 : nat16)", example_dir=EXAMPLE_DIR))
+    assert result == 255
+
+
+def test_nat8_result_out_of_range_is_an_error(canister):
+    err = call_canister_expect_trap(canister, "nat8_from_nat16", "(256 : nat16)", example_dir=EXAMPLE_DIR)
+    assert "out of range" in err

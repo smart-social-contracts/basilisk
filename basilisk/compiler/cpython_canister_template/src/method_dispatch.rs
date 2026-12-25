@@ -10,12 +10,15 @@
 //! 6. Encodes and replies with raw Candid bytes
 
 use crate::wasm_data::{MethodInfo, METHOD_METADATA, TYPE_DEFS, LIFECYCLE};
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 /// Call a user-defined lifecycle hook (init, post_upgrade, pre_upgrade, etc.).
 /// Reads the lifecycle metadata from LIFECYCLE global, decodes any Candid init args,
 /// and calls the corresponding Python function.
 pub fn call_lifecycle_hook(hook_name: &str) {
+    clear_stale_python_error();
     let hook_info = unsafe {
         LIFECYCLE
             .as_ref()
@@ -194,9 +197,29 @@ fn execute_guard(guard_name: &str) {
     ));
 }
 
+/// Clear a Python exception that an earlier message left set.
+///
+/// Every conversion fetches its own error, so this should find nothing; if
+/// one slipped through and was committed, later CPython calls would
+/// misbehave until an upgrade.
+fn clear_stale_python_error() {
+    unsafe {
+        if !basilisk_cpython::ffi::PyErr_Occurred().is_null() {
+            let stale = basilisk_cpython::PyError::fetch();
+            ic_cdk::println!("Cleared a pending Python exception: {}", stale.type_name);
+        }
+    }
+}
+
+/// The pending Python exception as an error message, clearing it.
+fn python_error() -> String {
+    basilisk_cpython::PyError::fetch().to_rust_err_string()
+}
+
 /// Main entry point for canister method execution.
 /// Called by execute_query_method / execute_update_method from lib.rs.
 pub fn execute_canister_method(method_index: i32, _is_update: bool) {
+    clear_stale_python_error();
     let method_info = unsafe {
         METHOD_METADATA
             .as_ref()
@@ -324,6 +347,7 @@ pub fn drive_generator(
         let mut send_value = basilisk_cpython::PyObjectRef::none();
 
         loop {
+            clear_stale_python_error();
             let result = gen.call_method_one_arg("send", &send_value);
 
             match result {
@@ -333,20 +357,21 @@ pub fn drive_generator(
                         // It's a _ServiceCall — make the IC inter-canister call
                         let return_raw = yielded.has_attr("_return_raw");
                         // Extract optional return type hint for typed decoding
-                        let return_type_hint = yielded.get_attr("_return_candid_type")
-                            .ok()
-                            .and_then(|obj| if obj.is_none() { None } else { obj.extract_str().ok() });
+                        let return_type_hint = return_type_hint_of(&yielded);
                         let call_result = perform_service_call(&yielded).await;
                         send_value = match call_result {
                             Ok(raw_bytes) => {
-                                let py_val = if return_raw {
+                                let decoded = if return_raw {
                                     // call_raw: return raw bytes, Python decodes with ic.candid_decode()
                                     basilisk_cpython::PyObjectRef::from_bytes(&raw_bytes)
-                                        .unwrap_or_else(|_| basilisk_cpython::PyObjectRef::none())
+                                        .map_err(|e| e.to_rust_err_string())
                                 } else {
                                     decode_candid_response_typed(&raw_bytes, return_type_hint.as_deref())
                                 };
-                                make_python_dict_result("Ok", py_val)
+                                match decoded {
+                                    Ok(py_val) => make_python_dict_result("Ok", py_val),
+                                    Err(msg) => make_python_dict_result("Err", python_text(&msg)),
+                                }
                             }
                             Err((rejection_code, msg)) => {
                                 let code_num = match rejection_code {
@@ -359,9 +384,7 @@ pub fn drive_generator(
                                     _ => 99,
                                 };
                                 let err_msg = format!("Rejection code {}, {}", code_num, msg);
-                                let py_err = basilisk_cpython::PyObjectRef::from_str(&err_msg)
-                                    .unwrap_or_else(|_| basilisk_cpython::PyObjectRef::none());
-                                make_python_dict_result("Err", py_err)
+                                make_python_dict_result("Err", python_text(&err_msg))
                             }
                         };
                     } else if yielded.has_attr("send") {
@@ -386,6 +409,43 @@ pub fn drive_generator(
             }
         }
     })
+}
+
+/// The `_return_candid_type` of a yielded call: absent or None means no hint.
+fn return_type_hint_of(service_call: &basilisk_cpython::PyObjectRef) -> Option<String> {
+    if !service_call.has_attr("_return_candid_type") {
+        return None;
+    }
+    let hint = service_call.get_attr("_return_candid_type").unwrap_or_else(|e| {
+        ic_cdk::trap(&format!("_return_candid_type: {}", e.to_rust_err_string()));
+    });
+    if hint.is_none() {
+        return None;
+    }
+    Some(hint.extract_str().unwrap_or_else(|e| {
+        ic_cdk::trap(&format!("_return_candid_type must be str: {}", e.to_rust_err_string()));
+    }))
+}
+
+/// A Python str for text the canister made itself; trapping is the only
+/// answer if even that cannot be allocated.
+fn python_text(text: &str) -> basilisk_cpython::PyObjectRef {
+    basilisk_cpython::PyObjectRef::from_str(text).unwrap_or_else(|e| {
+        ic_cdk::trap(&format!("Failed to create str: {}", e.to_rust_err_string()));
+    })
+}
+
+/// The cycles a call carries: its `payment` attribute, 0 when it has none.
+pub fn payment_of(service_call: &basilisk_cpython::PyObjectRef) -> u128 {
+    if !service_call.has_attr("payment") {
+        return 0;
+    }
+    service_call
+        .get_attr("payment")
+        .and_then(|p| p.extract_u128())
+        .unwrap_or_else(|e| {
+            ic_cdk::trap(&format!("_ServiceCall payment must be a non-negative int: {}", e.to_rust_err_string()));
+        })
 }
 
 /// Extract fields from a Python _ServiceCall object and make an IC inter-canister call.
@@ -425,17 +485,13 @@ async fn perform_service_call(
             ic_cdk::trap(&format!("_ServiceCall missing method_name: {}", e));
         });
 
-    // Extract payment (default 0)
-    let payment = service_call
-        .get_attr("payment")
-        .and_then(|p| p.extract_u64())
-        .unwrap_or(0u64);
+    let payment = payment_of(service_call);
 
     // Encode args to Candid
     // The args field is a tuple of Python objects — encode them generically
     let args_raw = encode_service_call_args(service_call);
 
-    ic_cdk::api::call::call_raw(ic_principal, &method_name, &args_raw, payment).await
+    ic_cdk::api::call::call_raw128(ic_principal, &method_name, &args_raw, payment).await
 }
 
 /// Encode the args from a _ServiceCall to Candid bytes.
@@ -450,6 +506,9 @@ async fn perform_service_call(
 ///    (via `_to_candid_text` → `candid_encode`).  Used as fallback or for
 ///    `ic.call_raw` / `ic.call_raw128`.
 /// 3. **Generic fallback** — iterate over `.args` and encode each as text.
+///
+/// A value that none of these can encode traps: the call is never sent with
+/// fewer or emptier arguments than the Python code gave.
 pub fn encode_service_call_args(service_call: &basilisk_cpython::PyObjectRef) -> Vec<u8> {
     // --- Priority 1: typed encoding via _python_call_args + _candid_arg_type ---
     if let (Ok(call_args), Ok(arg_type_obj)) = (
@@ -458,6 +517,9 @@ pub fn encode_service_call_args(service_call: &basilisk_cpython::PyObjectRef) ->
     ) {
         if let Ok(arg_type_str) = arg_type_obj.extract_str() {
             let length = unsafe { basilisk_cpython::ffi::PyObject_Length(call_args.as_ptr()) };
+            if length < 0 {
+                ic_cdk::trap(&format!("_python_call_args: {}", python_error()));
+            }
             if length > 0 {
                 let type_defs = unsafe { TYPE_DEFS.as_ref() }.cloned().unwrap_or_default();
                 let mut idl_values = Vec::new();
@@ -478,8 +540,7 @@ pub fn encode_service_call_args(service_call: &basilisk_cpython::PyObjectRef) ->
                     if let Some(candid_type) = type_str_to_candid_type(&arg_type_str, &type_defs) {
                         let types: Vec<candid::types::Type> = idl_values.iter().map(|_| candid_type.clone()).collect();
                         let idl_args = candid::IDLArgs::new(&idl_values);
-                        let env = candid::TypeEnv::new();
-                        if let Ok(bytes) = idl_args.to_bytes_with_types(&env, &types) {
+                        if let Ok(bytes) = idl_args.to_bytes_with_types(&candid_type_env(), &types) {
                             return bytes;
                         }
                     }
@@ -489,7 +550,11 @@ pub fn encode_service_call_args(service_call: &basilisk_cpython::PyObjectRef) ->
     }
 
     // --- Priority 2: pre-encoded raw args (from text path or ic.call_raw) ---
+    // None means the text path could not encode the arguments either.
     if let Ok(raw_args) = service_call.get_attr("_raw_args") {
+        if raw_args.is_none() {
+            ic_cdk::trap("Failed to encode the call's arguments to Candid");
+        }
         if let Ok(bytes) = raw_args.extract_bytes() {
             return bytes;
         }
@@ -502,56 +567,58 @@ pub fn encode_service_call_args(service_call: &basilisk_cpython::PyObjectRef) ->
     };
 
     let length = unsafe { basilisk_cpython::ffi::PyObject_Length(py_args.as_ptr()) };
-    if length <= 0 {
+    if length < 0 {
+        ic_cdk::trap(&format!("Call args: {}", python_error()));
+    }
+    if length == 0 {
         return vec![0x44, 0x49, 0x44, 0x4c, 0x00, 0x00]; // DIDL empty
     }
 
     let mut idl_values = Vec::new();
     for i in 0..length {
         let idx = basilisk_cpython::PyObjectRef::from_i64(i as i64).unwrap();
-        if let Ok(item) = py_args.get_item(&idx) {
-            if let Ok(val) = python_to_idl_value(&item, "text") {
-                idl_values.push(val);
-            }
-        }
+        let item = py_args.get_item(&idx).unwrap_or_else(|e| {
+            ic_cdk::trap(&format!("Call arg {}: {}", i, e.to_rust_err_string()));
+        });
+        let val = python_to_idl_value(&item, "text").unwrap_or_else(|e| {
+            ic_cdk::trap(&format!("Call arg {}: {}", i, e));
+        });
+        idl_values.push(val);
     }
 
     let idl_args = candid::IDLArgs::new(&idl_values);
-    idl_args
-        .to_bytes()
-        .unwrap_or_else(|_| vec![0x44, 0x49, 0x44, 0x4c, 0x00, 0x00])
+    idl_args.to_bytes().unwrap_or_else(|e| {
+        ic_cdk::trap(&format!("Failed to encode the call's arguments to Candid: {}", e));
+    })
 }
 
 /// Decode Candid response bytes to a Python object with optional type hint.
-/// If a type hint is provided, tries typed decoding first (handles opaque references).
-/// Falls back to typeless decoding, then raw bytes.
-fn decode_candid_response_typed(raw_bytes: &[u8], type_hint: Option<&str>) -> basilisk_cpython::PyObjectRef {
+/// If a type hint is provided, tries typed decoding first (handles opaque references),
+/// then typeless decoding. A reply that neither can read is an error, which
+/// the caller hands to Python as the call's Err.
+fn decode_candid_response_typed(
+    raw_bytes: &[u8],
+    type_hint: Option<&str>,
+) -> Result<basilisk_cpython::PyObjectRef, String> {
     if raw_bytes.is_empty() {
-        return basilisk_cpython::PyObjectRef::none();
+        return Ok(basilisk_cpython::PyObjectRef::none());
     }
 
     // Try typed decoding if we have a type hint
     if let Some(hint) = type_hint {
         if let Ok(result) = decode_with_type_hint(raw_bytes, hint) {
-            return result;
+            return Ok(result);
         }
         // Fall through to typeless decoding
     }
 
     // Typeless decoding
-    match candid::IDLArgs::from_bytes(raw_bytes) {
-        Ok(idl_args) => {
-            if let Some(first_val) = idl_args.args.into_iter().next() {
-                idl_value_to_python(&first_val).unwrap_or_else(|_| basilisk_cpython::PyObjectRef::none())
-            } else {
-                basilisk_cpython::PyObjectRef::none()
-            }
-        }
-        Err(_) => {
-            // If we can't decode as Candid, return raw bytes
-            basilisk_cpython::PyObjectRef::from_bytes(raw_bytes)
-                .unwrap_or_else(|_| basilisk_cpython::PyObjectRef::none())
-        }
+    let idl_args = candid::IDLArgs::from_bytes(raw_bytes)
+        .map_err(|e| format!("Failed to decode the reply: {}", e))?;
+    match idl_args.args.into_iter().next() {
+        Some(first_val) => idl_value_to_python(&first_val)
+            .map_err(|e| format!("Failed to convert the reply to Python: {}", e)),
+        None => Ok(basilisk_cpython::PyObjectRef::none()),
     }
 }
 
@@ -576,12 +643,6 @@ fn decode_with_type_hint(raw_bytes: &[u8], type_hint: &str) -> Result<basilisk_c
     }
 }
 
-/// Decode Candid response bytes to a Python object (typeless).
-/// Returns the first value from the decoded IDLArgs, or None if empty.
-fn decode_candid_response_to_python(raw_bytes: &[u8]) -> basilisk_cpython::PyObjectRef {
-    decode_candid_response_typed(raw_bytes, None)
-}
-
 /// Create a Python CallResult instance with Ok or Err.
 /// Falls back to a plain dict if the CallResult class isn't available.
 fn make_python_dict_result(key: &str, value: basilisk_cpython::PyObjectRef) -> basilisk_cpython::PyObjectRef {
@@ -598,8 +659,11 @@ fn make_python_dict_result(key: &str, value: basilisk_cpython::PyObjectRef) -> b
             let ok_key = basilisk_cpython::PyObjectRef::from_str("ok").unwrap();
             let err_key = basilisk_cpython::PyObjectRef::from_str("err").unwrap();
             let kwargs = basilisk_cpython::PyDict::new().unwrap();
-            let _ = kwargs.set_item(&ok_key, &ok_val);
-            let _ = kwargs.set_item(&err_key, &err_val);
+            for (k, v) in [(&ok_key, &ok_val), (&err_key, &err_val)] {
+                kwargs.set_item(k, v).unwrap_or_else(|e| {
+                    ic_cdk::trap(&format!("Failed to build CallResult: {}", e));
+                });
+            }
             let empty_args = basilisk_cpython::PyTuple::new(Vec::new()).unwrap();
             if let Ok(instance) = cls.call(&empty_args.into_object(), Some(&kwargs.into_object())) {
                 return instance;
@@ -610,7 +674,9 @@ fn make_python_dict_result(key: &str, value: basilisk_cpython::PyObjectRef) -> b
     let dict = basilisk_cpython::PyDict::new().unwrap_or_else(|e| {
         ic_cdk::trap(&format!("Failed to create dict: {}", e));
     });
-    let _ = dict.set_item_str(key, &value);
+    dict.set_item_str(key, &value).unwrap_or_else(|e| {
+        ic_cdk::trap(&format!("Failed to build call result: {}", e));
+    });
     dict.into_object()
 }
 
@@ -989,8 +1055,7 @@ pub fn encode_python_to_candid(
     // variant indices.
     let type_defs = unsafe { TYPE_DEFS.as_ref() }.map(|m| m.clone()).unwrap_or_default();
     if let Some(candid_type) = type_str_to_candid_type(return_type, &type_defs) {
-        let env = candid::TypeEnv::new();
-        if let Ok(bytes) = idl_args.to_bytes_with_types(&env, &[candid_type]) {
+        if let Ok(bytes) = idl_args.to_bytes_with_types(&candid_type_env(), &[candid_type]) {
             return bytes;
         }
     }
@@ -1002,7 +1067,10 @@ pub fn encode_python_to_candid(
 }
 
 /// Convert a Candid type string into a `candid::types::Type` for typed serialization.
-/// Returns None for types that cannot be represented (func, service, recursive, etc.).
+///
+/// A TYPE_DEFS name becomes a reference into `candid_type_env()`, so a
+/// recursive type is whole at any depth. Returns None when any part of the
+/// type cannot be represented, rather than leaving that part out.
 fn type_str_to_candid_type(
     type_str: &str,
     type_defs: &HashMap<String, String>,
@@ -1015,12 +1083,15 @@ fn type_str_to_candid_type_inner(
     type_defs: &HashMap<String, String>,
     depth: usize,
 ) -> Option<candid::types::Type> {
-    if depth > 16 {
-        return None; // Prevent infinite recursion on recursive types
-    }
-    let resolved = resolve_type(type_str, type_defs);
     use candid::types::internal::{TypeInner, Field};
-    let ty: candid::types::Type = match resolved {
+    if depth > 64 {
+        return None; // types spelt out this deep inline; names do not count
+    }
+    let trimmed = type_str.trim();
+    if is_type_name(trimmed) && type_defs.contains_key(trimmed) {
+        return Some(TypeInner::Var(trimmed.to_string()).into());
+    }
+    let ty: candid::types::Type = match trimmed {
         "" | "null" => TypeInner::Null.into(),
         "bool" => TypeInner::Bool.into(),
         "nat" => TypeInner::Nat.into(),
@@ -1051,24 +1122,22 @@ fn type_str_to_candid_type_inner(
         s => {
             if let Some(inner) = strip_compound_wrapper(s, "record") {
                 let fields = parse_fields(inner);
-                let mut candid_fields: Vec<Field> = fields.iter().map(|(name, ty)| {
-                    Field {
+                let mut candid_fields = fields.iter().map(|(name, ty)| {
+                    Some(Field {
                         id: std::rc::Rc::new(candid_name_to_label(name)),
-                        ty: type_str_to_candid_type_inner(ty, type_defs, depth + 1)
-                            .unwrap_or_else(|| TypeInner::Reserved.into()),
-                    }
-                }).collect();
+                        ty: type_str_to_candid_type_inner(ty, type_defs, depth + 1)?,
+                    })
+                }).collect::<Option<Vec<Field>>>()?;
                 candid_fields.sort_by(|a, b| a.id.get_id().cmp(&b.id.get_id()));
                 TypeInner::Record(candid_fields).into()
             } else if let Some(inner) = strip_compound_wrapper(s, "variant") {
                 let cases = parse_fields(inner);
-                let mut candid_fields: Vec<Field> = cases.iter().map(|(name, ty)| {
-                    Field {
+                let mut candid_fields = cases.iter().map(|(name, ty)| {
+                    Some(Field {
                         id: std::rc::Rc::new(candid_name_to_label(name)),
-                        ty: type_str_to_candid_type_inner(ty, type_defs, depth + 1)
-                            .unwrap_or_else(|| TypeInner::Null.into()),
-                    }
-                }).collect();
+                        ty: type_str_to_candid_type_inner(ty, type_defs, depth + 1)?,
+                    })
+                }).collect::<Option<Vec<Field>>>()?;
                 candid_fields.sort_by(|a, b| a.id.get_id().cmp(&b.id.get_id()));
                 TypeInner::Variant(candid_fields).into()
             } else if let Some(inner) = strip_compound_wrapper(s, "service") {
@@ -1076,9 +1145,7 @@ fn type_str_to_candid_type_inner(
                 let method_strs = parse_fields(inner);
                 let mut methods: Vec<(String, candid::types::Type)> = Vec::new();
                 for (name, sig) in &method_strs {
-                    if let Some(func_ty) = parse_func_signature(sig, type_defs, depth + 1) {
-                        methods.push((name.clone(), func_ty));
-                    }
+                    methods.push((name.clone(), parse_func_signature(sig, type_defs, depth + 1)?));
                 }
                 TypeInner::Service(methods).into()
             } else if s.starts_with("func ") {
@@ -1097,19 +1164,50 @@ fn type_str_to_candid_type_inner(
 /// Resolve a Candid type string, expanding named type references via TYPE_DEFS.
 fn resolve_type<'a>(candid_type: &'a str, type_defs: &'a HashMap<String, String>) -> &'a str {
     let trimmed = candid_type.trim();
-    // If it's a named type reference, look it up
-    if !trimmed.starts_with("record")
-        && !trimmed.starts_with("variant")
-        && !trimmed.starts_with("opt ")
-        && !trimmed.starts_with("vec ")
-        && !trimmed.contains(' ')
-        && !trimmed.contains('{')
-    {
+    if is_type_name(trimmed) {
         if let Some(def) = type_defs.get(trimmed) {
             return def.as_str();
         }
     }
     trimmed
+}
+
+/// Whether a trimmed type string is a name, rather than a type spelt out.
+fn is_type_name(trimmed: &str) -> bool {
+    !trimmed.starts_with("record")
+        && !trimmed.starts_with("variant")
+        && !trimmed.starts_with("opt ")
+        && !trimmed.starts_with("vec ")
+        && !trimmed.contains(' ')
+        && !trimmed.contains('{')
+}
+
+/// TYPE_DEFS as candid types, for the names that `type_str_to_candid_type`
+/// leaves as references. A definition that cannot be represented is left
+/// out, so encoding with a type that names it fails rather than guesses.
+fn candid_type_env() -> Rc<candid::TypeEnv> {
+    thread_local! {
+        static ENV: RefCell<Option<Rc<candid::TypeEnv>>> = RefCell::new(None);
+    }
+    ENV.with(|cell| {
+        if let Some(env) = cell.borrow().as_ref() {
+            return env.clone();
+        }
+        let type_defs = unsafe { TYPE_DEFS.as_ref() };
+        let empty = HashMap::new();
+        let defs = type_defs.unwrap_or(&empty);
+        let mut env = candid::TypeEnv::new();
+        for (name, def) in defs {
+            if let Some(ty) = type_str_to_candid_type(def, defs) {
+                env.0.insert(name.clone(), ty);
+            }
+        }
+        let env = Rc::new(env);
+        if type_defs.is_some() {
+            *cell.borrow_mut() = Some(env.clone());
+        }
+        env
+    })
 }
 
 /// Parse field definitions from inside `record { ... }` or `variant { ... }`.
@@ -1190,10 +1288,10 @@ fn parse_type_list(
     s: &str,
     type_defs: &HashMap<String, String>,
     depth: usize,
-) -> Vec<candid::types::Type> {
+) -> Option<Vec<candid::types::Type>> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let mut types = Vec::new();
     let mut current = String::new();
@@ -1208,9 +1306,7 @@ fn parse_type_list(
             ',' if paren_depth == 0 && brace_depth == 0 => {
                 let t = current.trim().to_string();
                 if !t.is_empty() {
-                    if let Some(ty) = type_str_to_candid_type_inner(&t, type_defs, depth + 1) {
-                        types.push(ty);
-                    }
+                    types.push(type_str_to_candid_type_inner(&t, type_defs, depth + 1)?);
                 }
                 current.clear();
             }
@@ -1219,11 +1315,9 @@ fn parse_type_list(
     }
     let t = current.trim().to_string();
     if !t.is_empty() {
-        if let Some(ty) = type_str_to_candid_type_inner(&t, type_defs, depth + 1) {
-            types.push(ty);
-        }
+        types.push(type_str_to_candid_type_inner(&t, type_defs, depth + 1)?);
     }
-    types
+    Some(types)
 }
 
 /// Parse a Candid function signature string like `(text, nat64) -> (bool) query`
@@ -1257,8 +1351,8 @@ fn parse_func_signature(
         _ => vec![],
     };
 
-    let args = parse_type_list(args_str, type_defs, depth);
-    let rets = parse_type_list(rets_str, type_defs, depth);
+    let args = parse_type_list(args_str, type_defs, depth)?;
+    let rets = parse_type_list(rets_str, type_defs, depth)?;
 
     Some(TypeInner::Func(Function { modes, args, rets }).into())
 }
@@ -1540,7 +1634,7 @@ fn python_to_idl_value_inner(
     // Primitive and compound types
     match resolved {
         "" | "null" => Ok(candid::IDLValue::Null),
-        "bool" => Ok(candid::IDLValue::Bool(obj.extract_bool())),
+        "bool" => Ok(candid::IDLValue::Bool(obj.extract_bool().map_err(|e| e.to_rust_err_string())?)),
         "text" => {
             let s = obj.extract_str().map_err(|e| e.to_rust_err_string())?;
             Ok(candid::IDLValue::Text(s))
@@ -1559,15 +1653,15 @@ fn python_to_idl_value_inner(
         }
         "nat8" => {
             let v = obj.extract_u64().map_err(|e| e.to_rust_err_string())?;
-            Ok(candid::IDLValue::Nat8(v as u8))
+            Ok(candid::IDLValue::Nat8(in_range(v, "nat8")?))
         }
         "nat16" => {
             let v = obj.extract_u64().map_err(|e| e.to_rust_err_string())?;
-            Ok(candid::IDLValue::Nat16(v as u16))
+            Ok(candid::IDLValue::Nat16(in_range(v, "nat16")?))
         }
         "nat32" => {
             let v = obj.extract_u64().map_err(|e| e.to_rust_err_string())?;
-            Ok(candid::IDLValue::Nat32(v as u32))
+            Ok(candid::IDLValue::Nat32(in_range(v, "nat32")?))
         }
         "nat64" => {
             let v = obj.extract_u64().map_err(|e| e.to_rust_err_string())?;
@@ -1575,15 +1669,15 @@ fn python_to_idl_value_inner(
         }
         "int8" => {
             let v = obj.extract_i64().map_err(|e| e.to_rust_err_string())?;
-            Ok(candid::IDLValue::Int8(v as i8))
+            Ok(candid::IDLValue::Int8(in_range(v, "int8")?))
         }
         "int16" => {
             let v = obj.extract_i64().map_err(|e| e.to_rust_err_string())?;
-            Ok(candid::IDLValue::Int16(v as i16))
+            Ok(candid::IDLValue::Int16(in_range(v, "int16")?))
         }
         "int32" => {
             let v = obj.extract_i64().map_err(|e| e.to_rust_err_string())?;
-            Ok(candid::IDLValue::Int32(v as i32))
+            Ok(candid::IDLValue::Int32(in_range(v, "int32")?))
         }
         "int64" => {
             let v = obj.extract_i64().map_err(|e| e.to_rust_err_string())?;
@@ -1619,12 +1713,15 @@ fn python_to_idl_value_inner(
             // Func type: Python tuple (Principal, method_name_str)
             unsafe {
                 let len = basilisk_cpython::ffi::PySequence_Length(obj.as_ptr());
+                if len < 0 {
+                    return Err(format!("func value must be a 2-tuple (principal, method): {}", python_error()));
+                }
                 if len != 2 {
                     return Err(format!("func value must be a 2-tuple (principal, method), got length {}", len));
                 }
                 let principal_obj = basilisk_cpython::ffi::PySequence_GetItem(obj.as_ptr(), 0);
                 if principal_obj.is_null() {
-                    return Err("func: null principal".to_string());
+                    return Err(format!("func principal: {}", python_error()));
                 }
                 let principal_py = basilisk_cpython::PyObjectRef::from_owned(principal_obj)
                     .ok_or_else(|| "func: null principal obj".to_string())?;
@@ -1638,7 +1735,7 @@ fn python_to_idl_value_inner(
 
                 let method_obj = basilisk_cpython::ffi::PySequence_GetItem(obj.as_ptr(), 1);
                 if method_obj.is_null() {
-                    return Err("func: null method name".to_string());
+                    return Err(format!("func method name: {}", python_error()));
                 }
                 let method_py = basilisk_cpython::PyObjectRef::from_owned(method_obj)
                     .ok_or_else(|| "func: null method obj".to_string())?;
@@ -1661,13 +1758,13 @@ fn python_to_idl_value_inner(
             unsafe {
                 let len = basilisk_cpython::ffi::PySequence_Length(obj.as_ptr());
                 if len < 0 {
-                    return Err("not a sequence".to_string());
+                    return Err(format!("not a sequence: {}", python_error()));
                 }
                 let mut items = Vec::with_capacity(len as usize);
                 for i in 0..len {
                     let item = basilisk_cpython::ffi::PySequence_GetItem(obj.as_ptr(), i);
                     if item.is_null() {
-                        return Err(format!("null item at index {}", i));
+                        return Err(format!("item {}: {}", i, python_error()));
                     }
                     let py_obj = basilisk_cpython::PyObjectRef::from_owned(item)
                         .ok_or_else(|| "null item".to_string())?;
@@ -1724,6 +1821,11 @@ fn python_to_idl_value_inner(
             Ok(candid::IDLValue::Text(s))
         }
     }
+}
+
+/// Narrow an extracted int to a Candid type, refusing what does not fit.
+fn in_range<T: TryFrom<V>, V: core::fmt::Display + Copy>(value: V, candid_type: &str) -> Result<T, String> {
+    T::try_from(value).map_err(|_| format!("{} out of range for {}", value, candid_type))
 }
 
 /// Convert a Python dict to a Candid Record.
@@ -1817,6 +1919,7 @@ fn python_dict_to_variant(
     let keys = unsafe {
         let keys_obj = basilisk_cpython::ffi::PyDict_Keys(obj.as_ptr());
         if keys_obj.is_null() {
+            basilisk_cpython::ffi::PyErr_Clear();
             let repr = obj.str_repr().unwrap_or_else(|_| "<repr failed>".to_string());
             let case_names: Vec<&str> = cases.iter().map(|(n,_)| n.as_str()).collect();
             return Err(format!("Variant value is not a dict (repr='{}', cases={:?})", repr, case_names));
@@ -1830,11 +1933,12 @@ fn python_dict_to_variant(
             ));
         }
         let key = basilisk_cpython::ffi::PyList_GetItem(keys_obj, 0); // borrowed ref
-        let key_obj = basilisk_cpython::PyObjectRef::from_borrowed(key)
-            .ok_or_else(|| "null variant key".to_string())?;
-        let key_str = key_obj.extract_str().map_err(|e| e.to_rust_err_string())?;
+        let key_str = match basilisk_cpython::PyObjectRef::from_borrowed(key) {
+            Some(key_obj) => key_obj.extract_str().map_err(|e| e.to_rust_err_string()),
+            None => Err("null variant key".to_string()),
+        };
         basilisk_cpython::ffi::Py_DecRef(keys_obj);
-        key_str
+        key_str?
     };
 
     // Find the matching case and its type

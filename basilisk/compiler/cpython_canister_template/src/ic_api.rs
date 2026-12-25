@@ -555,7 +555,10 @@ unsafe extern "C" fn ic_candid_encode(
     };
     match candid_parser::parse_idl_args(&s) {
         Ok(args) => {
-            let bytes = args.to_bytes().unwrap_or_default();
+            let bytes = match args.to_bytes() {
+                Ok(b) => b,
+                Err(e) => return raise_value_error(&format!("candid_encode error: {}", e)),
+            };
             // Patch func types to include query annotation for IC HTTP transforms
             let bytes = patch_candid_func_query(bytes);
             match PyObjectRef::from_bytes(&bytes) {
@@ -563,15 +566,24 @@ unsafe extern "C" fn ic_candid_encode(
                 Err(_) => core::ptr::null_mut(),
             }
         }
-        Err(e) => {
-            // The parser may quote the text back, NUL characters included,
-            // so the message goes in as a sized str rather than a C string.
-            if let Ok(msg) = PyObjectRef::from_str(&format!("candid_encode error: {}", e)) {
-                ffi::PyErr_SetObject(ffi::PyExc_ValueError, msg.as_ptr());
-            }
-            core::ptr::null_mut()
-        }
+        Err(e) => raise_value_error(&format!("candid_encode error: {}", e)),
     }
+}
+
+/// Raise ValueError(message) and return the NULL that signals it.
+///
+/// The message may quote text back, NUL characters included, so it goes in
+/// as a sized str rather than a C string.
+unsafe fn raise_value_error(message: &str) -> *mut ffi::PyObject {
+    if let Ok(msg) = PyObjectRef::from_str(message) {
+        ffi::PyErr_SetObject(ffi::PyExc_ValueError, msg.as_ptr());
+    }
+    core::ptr::null_mut()
+}
+
+/// Narrow an extracted int, trapping with `what` when it does not fit.
+fn fits<T: TryFrom<u64>>(value: u64, what: &str) -> T {
+    T::try_from(value).unwrap_or_else(|_| ic_cdk::trap(&format!("{} out of range: {}", what, value)))
 }
 
 unsafe extern "C" fn ic_msg_cycles_accept(
@@ -621,7 +633,7 @@ unsafe extern "C" fn ic_performance_counter(
         None => return core::ptr::null_mut(),
     };
     let counter_type: u32 = match obj.extract_u64() {
-        Ok(v) => v as u32,
+        Ok(v) => fits(v, "performance_counter: counter_type"),
         Err(_) => { ic_cdk::trap("performance_counter: expected int argument"); }
     };
     let count = ic_cdk::api::performance_counter(counter_type);
@@ -742,7 +754,7 @@ unsafe extern "C" fn ic_stable_grow(
         None => return core::ptr::null_mut(),
     };
     let new_pages: u32 = match obj.extract_u64() {
-        Ok(v) => v as u32,
+        Ok(v) => fits(v, "stable_grow: new_pages"),
         Err(_) => { ic_cdk::trap("stable_grow: expected int argument"); }
     };
     match ic_cdk::api::stable::stable_grow(new_pages) {
@@ -769,12 +781,12 @@ unsafe extern "C" fn ic_stable_read(
     if args_tuple.len() != 2 {
         ic_cdk::trap("stable_read: expected 2 arguments (offset, length)");
     }
-    let offset = match args_tuple.get_item(0) {
-        Some(o) => match o.extract_u64() { Ok(v) => v as u32, Err(_) => { ic_cdk::trap("stable_read: offset must be int"); } },
+    let offset: u32 = match args_tuple.get_item(0) {
+        Some(o) => match o.extract_u64() { Ok(v) => fits(v, "stable_read: offset"), Err(_) => { ic_cdk::trap("stable_read: offset must be int"); } },
         None => { ic_cdk::trap("stable_read: missing offset"); }
     };
-    let length = match args_tuple.get_item(1) {
-        Some(o) => match o.extract_u64() { Ok(v) => v as u32, Err(_) => { ic_cdk::trap("stable_read: length must be int"); } },
+    let length: u32 = match args_tuple.get_item(1) {
+        Some(o) => match o.extract_u64() { Ok(v) => fits(v, "stable_read: length"), Err(_) => { ic_cdk::trap("stable_read: length must be int"); } },
         None => { ic_cdk::trap("stable_read: missing length"); }
     };
     let mut buf = vec![0u8; length as usize];
@@ -797,8 +809,8 @@ unsafe extern "C" fn ic_stable_write(
     if args_tuple.len() != 2 {
         ic_cdk::trap("stable_write: expected 2 arguments (offset, data)");
     }
-    let offset = match args_tuple.get_item(0) {
-        Some(o) => match o.extract_u64() { Ok(v) => v as u32, Err(_) => { ic_cdk::trap("stable_write: offset must be int"); } },
+    let offset: u32 = match args_tuple.get_item(0) {
+        Some(o) => match o.extract_u64() { Ok(v) => fits(v, "stable_write: offset"), Err(_) => { ic_cdk::trap("stable_write: offset must be int"); } },
         None => { ic_cdk::trap("stable_write: missing offset"); }
     };
     let data = match args_tuple.get_item(1) {
@@ -853,7 +865,7 @@ unsafe extern "C" fn ic_stable64_read(
         Some(o) => match o.extract_u64() { Ok(v) => v, Err(_) => { ic_cdk::trap("stable64_read: length must be int"); } },
         None => { ic_cdk::trap("stable64_read: missing length"); }
     };
-    let mut buf = vec![0u8; length as usize];
+    let mut buf = vec![0u8; fits::<usize>(length, "stable64_read: length")];
     ic_cdk::api::stable::stable64_read(offset, &mut buf);
     match PyObjectRef::from_bytes(&buf) {
         Ok(obj) => obj.into_ptr(),
@@ -1154,14 +1166,11 @@ unsafe extern "C" fn ic_notify_raw(
     });
 
     // Extract cycles (optional, default 0)
-    let cycles: u128 = if args_tuple.len() > 3 {
-        if let Some(c) = args_tuple.get_item(3) {
-            c.extract_u64().unwrap_or(0) as u128
-        } else {
-            0
-        }
-    } else {
-        0
+    let cycles: u128 = match args_tuple.get_item(3) {
+        Some(c) => c.extract_u128().unwrap_or_else(|e| {
+            ic_cdk::trap(&format!("notify_raw: cycles must be a non-negative int: {}", e.to_rust_err_string()));
+        }),
+        None => 0,
     };
 
     // Call ic_cdk notify_raw
@@ -1236,10 +1245,7 @@ unsafe extern "C" fn ic_notify_service_call(
             ic_cdk::trap(&format!("notify_service_call: missing method_name: {}", e.to_rust_err_string()));
         });
 
-    // Extract payment (default 0)
-    let payment = service_call.get_attr("payment")
-        .and_then(|p| p.extract_u64())
-        .unwrap_or(0u64) as u128;
+    let payment = crate::method_dispatch::payment_of(&service_call);
 
     // Encode args using the same logic as method_dispatch::encode_service_call_args
     let args_raw = crate::method_dispatch::encode_service_call_args(&service_call);
@@ -1289,7 +1295,7 @@ unsafe extern "C" fn ic_notify_service_call(
 /// Helper: extract memory_id (u8) from a PyObject.
 unsafe fn extract_mem_id(obj: *mut ffi::PyObject) -> u8 {
     let o = PyObjectRef::from_borrowed(obj).expect("extract_mem_id: null");
-    o.extract_u64().expect("extract_mem_id: not int") as u8
+    fits(o.extract_u64().expect("extract_mem_id: not int"), "memory_id")
 }
 
 /// Helper: build a Python list of bytes objects from Vec<Vec<u8>>.
@@ -1396,7 +1402,7 @@ unsafe extern "C" fn ic_smap_range(
     let id = extract_mem_id(t.get_item(0).unwrap().as_ptr());
     let start = t.get_item(1).unwrap().extract_bytes().expect("smap_range: start bytes");
     let end = t.get_item(2).unwrap().extract_bytes().expect("smap_range: end bytes");
-    let limit = t.get_item(3).unwrap().extract_u64().expect("smap_range: limit int") as usize;
+    let limit: usize = fits(t.get_item(3).unwrap().extract_u64().expect("smap_range: limit int"), "smap_range: limit");
     pairs_to_pylist(crate::stable_structures::smap_range(id, &start, &end, limit))
 }
 
