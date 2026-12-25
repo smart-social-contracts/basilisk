@@ -12,14 +12,19 @@ on:
         - cron: "0 6 * * 1" # Every Monday at 06:00 UTC
     workflow_dispatch:
 
+permissions:
+    contents: read
+
 jobs:
     cargo-audit:
         runs-on: ubuntu-latest
         steps:
             - uses: actions/checkout@v4
+              with:
+                  persist-credentials: false
 
             - name: Install cargo-audit
-              run: cargo install cargo-audit
+              run: cargo install cargo-audit --version "=0.23.0" --locked
 
             - name: Run cargo audit
               working-directory: basilisk/compiler/cpython_canister_template

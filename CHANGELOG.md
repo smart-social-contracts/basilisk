@@ -91,6 +91,8 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
 - The template build installs fixed tools: WASI SDK 25 and 24 (for CPython) checked by sha256, Rust 1.99.1, wasi2ic
   0.2.16 with its lock file, and the template's own `Cargo.lock` (`--locked`). An unused wasm-opt download is gone.
 - The CPython source is checked against the commit of its tag (v3.13.0, 60403a54), after a clone and for a cached tree.
+- Workflow inputs reach their scripts through the environment, not by `${{ }}` in the script, and the security audit
+  runs with a read-only token and a fixed cargo-audit.
 
 ### Fixed
 

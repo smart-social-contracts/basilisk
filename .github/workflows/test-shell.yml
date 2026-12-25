@@ -82,8 +82,9 @@ jobs:
                   pip install -e ".[test]"
 
             - name: Run tests (${{ matrix.shard }})
+              env:
+                  FILTER: ${{ inputs.test_filter }}
               run: |
-                  FILTER="${{ inputs.test_filter }}"
                   if [ -n "$FILTER" ]; then
                     PYTHONPATH=. python -m pytest tests/ -v -k "$FILTER"
                   else

@@ -101,10 +101,11 @@ jobs:
               shell: bash -l {0}
               working-directory: benchmarks/counter
               timeout-minutes: 45
+              env:
+                  NETWORK: ${{ github.event.inputs.network }}
+                  RUNS: ${{ github.event.inputs.runs || '5' }}
               run: |
                   source venv/bin/activate
-                  NETWORK="${{ github.event.inputs.network }}"
-                  RUNS="${{ github.event.inputs.runs || '5' }}"
                   bash run_benchmark.sh cpython --network "$NETWORK" --runs "$RUNS"
 
             - name: Upload results
@@ -193,10 +194,11 @@ jobs:
               shell: bash -l {0}
               working-directory: benchmarks/sandbox
               timeout-minutes: 45
+              env:
+                  NETWORK: ${{ github.event.inputs.network }}
+                  RUNS: ${{ github.event.inputs.runs || '5' }}
               run: |
                   source venv/bin/activate
-                  NETWORK="${{ github.event.inputs.network }}"
-                  RUNS="${{ github.event.inputs.runs || '5' }}"
                   bash run_benchmark.sh --network "$NETWORK" --runs "$RUNS"
 
             - name: Upload results
@@ -251,9 +253,10 @@ jobs:
             - name: Run full benchmark
               working-directory: benchmarks/counter_rust
               timeout-minutes: 45
+              env:
+                  NETWORK: ${{ github.event.inputs.network }}
+                  RUNS: ${{ github.event.inputs.runs || '5' }}
               run: |
-                  NETWORK="${{ github.event.inputs.network }}"
-                  RUNS="${{ github.event.inputs.runs || '5' }}"
                   bash run_benchmark.sh --network "$NETWORK" --runs "$RUNS"
 
             - name: Upload results
@@ -295,9 +298,10 @@ jobs:
             - name: Run full benchmark
               working-directory: benchmarks/counter_motoko
               timeout-minutes: 45
+              env:
+                  NETWORK: ${{ github.event.inputs.network }}
+                  RUNS: ${{ github.event.inputs.runs || '5' }}
               run: |
-                  NETWORK="${{ github.event.inputs.network }}"
-                  RUNS="${{ github.event.inputs.runs || '5' }}"
                   bash run_benchmark.sh --network "$NETWORK" --runs "$RUNS"
 
             - name: Upload results
