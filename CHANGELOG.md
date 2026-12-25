@@ -96,6 +96,8 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
 
 ### Fixed
 
+- `basilisk.canisters.icrc` reads the `memo` of an index canister's transactions as bytes (`opt blob`), as the index
+  sends it. It was declared `opt vec nat`, so every memo arrived as `None`.
 - A recursive value deeper than 8 levels arrives whole, in replies and in outgoing calls. From v0.8.45 to v0.17.0,
   typed encoding stopped after 16 nested types and left the deeper part of the value out, without an error: a record
   that holds itself (`child: Opt["Node"]`) lost everything below its 8th level, and the recursive `Value` in a realm's

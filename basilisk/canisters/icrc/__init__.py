@@ -117,7 +117,7 @@ class Approve(Record):
     """ICRC-2 approval operation record."""
     fee: Opt[nat]
     from_: Account
-    memo: Opt[Vec[nat]]
+    memo: Opt[blob]
     created_at_time: Opt[nat64]
     amount: nat
     expected_allowance: Opt[nat]
@@ -134,7 +134,7 @@ class TransferTx(Record):
     to: Account
     fee: Opt[nat]
     from_: Account
-    memo: Opt[Vec[nat]]
+    memo: Opt[blob]
     created_at_time: Opt[nat64]
     amount: nat
     spender: Opt[Spender]
@@ -143,7 +143,7 @@ class TransferTx(Record):
 class MintTx(Record):
     """Mint transaction details from the indexer."""
     to: Account
-    memo: Opt[Vec[nat]]
+    memo: Opt[blob]
     created_at_time: Opt[nat64]
     amount: nat
 
@@ -151,7 +151,7 @@ class MintTx(Record):
 class BurnTx(Record):
     """Burn transaction details from the indexer."""
     from_: Account
-    memo: Opt[Vec[nat]]
+    memo: Opt[blob]
     created_at_time: Opt[nat64]
     amount: nat
     spender: Opt[Spender]
@@ -242,22 +242,22 @@ _TRANSFER_ERROR_CANDID = (
 )
 _TRANSFER_TX_CANDID = (
     f'record {{ to : {_ACCOUNT_CANDID}; fee : opt nat; '
-    f'from : {_ACCOUNT_CANDID}; memo : opt vec nat; '
+    f'from : {_ACCOUNT_CANDID}; memo : opt blob; '
     f'created_at_time : opt nat64; amount : nat; '
     f'spender : opt {_SPENDER_CANDID} }}'
 )
 _MINT_TX_CANDID = (
-    f'record {{ to : {_ACCOUNT_CANDID}; memo : opt vec nat; '
+    f'record {{ to : {_ACCOUNT_CANDID}; memo : opt blob; '
     f'created_at_time : opt nat64; amount : nat }}'
 )
 _BURN_TX_CANDID = (
-    f'record {{ from : {_ACCOUNT_CANDID}; memo : opt vec nat; '
+    f'record {{ from : {_ACCOUNT_CANDID}; memo : opt blob; '
     f'created_at_time : opt nat64; amount : nat; '
     f'spender : opt {_SPENDER_CANDID} }}'
 )
 _APPROVE_CANDID = (
     f'record {{ fee : opt nat; from : {_ACCOUNT_CANDID}; '
-    f'memo : opt vec nat; created_at_time : opt nat64; amount : nat; '
+    f'memo : opt blob; created_at_time : opt nat64; amount : nat; '
     f'expected_allowance : opt nat; expires_at : opt nat64; '
     f'spender : {_SPENDER_CANDID} }}'
 )
