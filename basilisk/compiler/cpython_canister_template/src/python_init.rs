@@ -985,8 +985,8 @@ def _basilisk_load_files():
                 _ros.makedirs(_parent, exist_ok=True)
             with _original_open(_path, 'wb') as _f:
                 _f.write(_content)
-        except Exception:
-            pass
+        except Exception as _e:
+            _basilisk_ic.print(f"Could not restore file {_kbytes!r}: {type(_e).__name__}: {_e}")
 
 # === Func/Service/Query/Update type stubs ===
 class _FuncType:

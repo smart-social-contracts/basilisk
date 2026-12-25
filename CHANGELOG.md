@@ -38,6 +38,8 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
 - The lookups built from a canister's type definitions are built at the end of `init` and `post_upgrade`. Built on
   first use, they were rebuilt by every query until an update had run: about 67 M instructions per query with a
   realm's 729 type definitions.
+- A file that cannot be restored from stable memory after an upgrade is reported in the canister log, with its name
+  and the reason; it was skipped without a word.
 
 ### Fixed
 
