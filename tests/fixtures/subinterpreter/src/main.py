@@ -881,6 +881,30 @@ def test_sandbox_hardening() -> Vec[str]:
     results.append("PASS no standard streams in a sandbox" if err is None
                    else f"FAIL standard streams: {err}")
 
+    for label, attempt in (
+        ("sys._current_frames refused in a sandbox",
+         "__import__('sys')._current_frames()"),
+        ("code.replace refused in a sandbox",
+         "(lambda: 1).__code__.replace(co_name='x')"),
+        ("marshal.loads refused in a sandbox",
+         "__import__('marshal').loads(b'N')"),
+    ):
+        err = _spawn_ok("try:\n"
+                        f"    {attempt}\n"
+                        "    allowed = True\n"
+                        "except PermissionError:\n"
+                        "    allowed = False\n"
+                        "assert not allowed, 'allowed'\n")
+        results.append(f"PASS {label}" if err is None
+                       else f"FAIL {label}: {err}")
+
+    err = _spawn_ok("assert 'x'.encode('cp1252') == b'x'\n"
+                    "ns = {}\n"
+                    "exec(compile('y = 2', 'text', 'exec'), ns)\n"
+                    "assert ns['y'] == 2\n")
+    results.append("PASS frozen imports and exec(compile()) work in a sandbox"
+                   if err is None else f"FAIL allowed events: {err}")
+
     return results
 
 

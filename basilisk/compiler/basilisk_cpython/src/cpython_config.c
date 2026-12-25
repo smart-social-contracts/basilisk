@@ -728,11 +728,18 @@ const char *_PyImport_DynLoadFiletab[] = { NULL };
  *                bootstrap needs it in every interpreter.
  *   _weakref     weak references to the interpreter's own objects.
  *   atexit       callbacks of the interpreter itself, run at its teardown.
- *   gc           the interpreter's own collector.
+ *   gc           the interpreter's own collector; get_objects,
+ *                get_referrers and get_referents (which can hand out
+ *                objects still being built) are refused by the audit hook.
  *   marshal      conversion of the interpreter's own objects to bytes and
- *                back; importlib's bootstrap needs it.
+ *                back; importlib's bootstrap needs it. In a sandbox the
+ *                audit hook allows loads only of the image's frozen
+ *                modules, and refuses dumps and load.
  *   _imp         the import system's builtin and frozen-module loader. No
  *                dynamic loading on WASI (create_dynamic is absent).
+ *                docs/SUBINTERPRETER_AUDIT.md (D10) lists what each of its
+ *                functions and those of sys, gc, _thread and _weakref
+ *                reach.
  *   _warnings    the interpreter's own warning filters.
  *   _basilisk_sandbox
  *                refuses to exist outside the main interpreter.

@@ -149,7 +149,8 @@ def test_metering(canister):
 def test_sandbox_hardening(canister):
     """What the sandbox refuses at its edges: only exact plain types cross
     the boundary; only plain functions are entry points; the sandbox
-    module exists in the main interpreter only; no files."""
+    module exists in the main interpreter only; no files; only allowed
+    audit events."""
     raw = call_canister(
         canister, "test_sandbox_hardening", example_dir=EXAMPLE_DIR
     )
@@ -163,6 +164,10 @@ def test_sandbox_hardening(canister):
         "PASS posix.listdir refused in a sandbox",
         "PASS posix.unlink refused in a sandbox",
         "PASS no standard streams in a sandbox",
+        "PASS sys._current_frames refused in a sandbox",
+        "PASS code.replace refused in a sandbox",
+        "PASS marshal.loads refused in a sandbox",
+        "PASS frozen imports and exec(compile()) work in a sandbox",
     ):
         assert needle in raw, f"missing/failed: {raw}"
 

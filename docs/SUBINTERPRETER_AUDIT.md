@@ -882,6 +882,94 @@ subsequently deleted rather than fixed.
 end-to-end, and the type-widening documentation all landed. The
 subinterpreter sandboxing feature is complete.
 
+## D10. What a sandbox may reach: the audit hook and the reach table
+
+**The audit hook.** `basilisk_sandbox.c` adds one C audit hook
+(`PySys_AddAuditHook`) at the first spawn, before any sandbox exists, and
+checks with a probe event that it is active; spawn refuses otherwise. The
+hook is process-wide and acts only outside the main interpreter. There it
+lets through an **allow list** of events and refuses every other one with
+`PermissionError: <event> is not available in a sandbox`:
+
+| Event | Why a sandbox needs it |
+|---|---|
+| `import` | the import system |
+| `compile`, `exec` | `compile()`, `exec()` of text or compiled code, `ast.parse()`, frozen modules; a realm's loader builds modules from text |
+| `object.__getattr__` | reading `__code__`, `__globals__`, `tb_frame`, `f_code`, `gi_frame` (the legislation library reads `__code__.co_firstlineno` and `tb_frame.f_code.co_filename`) |
+| `object.__setattr__`, `object.__delattr__` | a type's `__name__`, `__qualname__`, `__bases__`, `__class__`, a function's `__defaults__`; **not** a function's `__code__` |
+| `builtins.id`, `sys._getframe`, `sys._getframemodulename` | plain Python |
+| `sys.unraisablehook` | calling the sandbox's own unraisable hook |
+| `cpython.PyInterpreterState_Clear` | the sandbox's own teardown |
+| `marshal.loads` | **only** for bytes equal to a module frozen into the interpreter image: every frozen import unmarshals those |
+
+Everything else is refused, among it: `open` (files and descriptors are
+the host's), `code.__new__` (building or replacing a code object), setting a
+function's `__code__`, `function.__new__`, `marshal.loads` of other bytes
+(also through `_imp.get_frozen_object(name, data)`), `marshal.load`,
+`marshal.dumps`, `sys._current_frames` and `sys._current_exceptions` (both
+walk **every** interpreter and would hand the sandbox the host's frames and
+exceptions), `sys.settrace`, `sys.setprofile`,
+`sys.monitoring.register_callback`, `gc.get_objects`, `gc.get_referrers`,
+`gc.get_referents` (they can hand out objects still under construction),
+`sys.addaudithook` (CPython swallows the refusal and adds no hook),
+`builtins.breakpoint`, `cpython.PyInterpreterState_New`, and any event
+sandboxed code raises itself with `sys.audit()`. An event that a later
+CPython adds is refused until it is reviewed. The arguments of an allowed
+event are checked for CPython's own shape before they are read, since
+`sys.audit()` can raise any event with any arguments.
+
+Only while spawn is inside `Py_NewInterpreterFromConfig`, when CPython's own
+initialization of the new interpreter runs and no sandboxed code, does the
+hook let everything through (that initialization opens the standard streams
+on file descriptors 0-2, which the bootstrap then drops). Because the hook
+treats every interpreter but the main one as a sandbox, an interpreter made
+any other way after the first spawn cannot even open its standard streams.
+
+**What this does not prove.** A sandbox is a CPython subinterpreter in the
+canister's one linear memory, next to the host interpreter. The hook keeps
+sandboxed code to what CPython itself checks: code objects come from the
+compiler or from the frozen image, never from hand-made bytes, and the
+functions that reach other interpreters are refused or removed. A
+subinterpreter is a strong fence, but it is not a proof against every bug
+in CPython: a memory-safety bug in CPython 3.13.0 that plain Python can
+trigger would cross it.
+
+**Reach table.** Each function of `sys`, `_imp`, `gc`, `_thread` and
+`_weakref` that a sandbox can call and that touches more than its own
+interpreter's objects, or touches them in a way CPython does not check.
+`_interpreters`, `_interpchannels`, `_interpqueues` and
+`_xxsubinterpreters` are not compiled in (see the inittab in
+`cpython_config.c`).
+
+| Function | Reach | What stops it |
+|---|---|---|
+| `sys._current_frames()`, `sys._current_exceptions()` | frames / exceptions of every interpreter, the host's included | audit hook (not on the allow list) |
+| `sys._debugmallocstats()` | writes allocator statistics to the C stderr (fd 2), no audit event | removed from the sandbox's `sys` at spawn |
+| `sys.getallocatedblocks()` | a block count summed over all interpreters, no audit event | removed from the sandbox's `sys` at spawn |
+| `sys.activate_stack_trampoline()`, `deactivate_stack_trampoline()`, `is_stack_trampoline_active()` | the runtime-wide perf trampoline (compiled out on WASI), no audit event | removed from the sandbox's `sys` at spawn |
+| `sys.settrace()`, `sys.setprofile()`, `sys._settraceallthreads()`, `sys._setprofileallthreads()`, `sys.monitoring.register_callback()` | the sandbox's own threads; a trace function may set `f_lineno` | audit hook |
+| `sys.addaudithook()`, `sys.audit()` | the sandbox's own Python hooks | audit hook |
+| `sys._getframe()`, `sys._getframemodulename()` | the sandbox's own frames | allowed |
+| `sys.setrecursionlimit()`, `set_int_max_str_digits()`, `setswitchinterval()`, `_clear_type_cache()`, `_clear_internal_caches()`, `intern()` | the sandbox's own interpreter (per-interpreter state in 3.13; the switch interval is its own GIL's) | nothing needed |
+| `sys.is_finalizing()` | reads one runtime flag | nothing needed |
+| `_imp.create_builtin()`, `exec_builtin()` | fresh instances of inittab modules; the runtime-wide extension cache is used only for single-phase modules, of which the inittab has none | `_basilisk_sandbox` refuses in its create slot and in each function |
+| `_imp._override_multi_interp_extensions_check()` | switches off `check_multi_interp_extensions` for the sandbox itself, no audit event | opens nothing while every inittab module is multi-phase; not removable (a fresh `_imp` comes from `create_builtin`), so documented here |
+| `_imp._override_frozen_modules_for_tests()` | whether the sandbox itself uses frozen modules | nothing needed (with `sys.path == []` it can only make imports fail) |
+| `_imp.get_frozen_object()`, `init_frozen()`, `find_frozen()`, `is_frozen()`, `_frozen_module_names()` | the read-only frozen tables of the image | `marshal.loads` allow-list rule for unmarshalling |
+| `_imp.create_dynamic()`, `exec_dynamic()` | loading a shared library | absent on WASI (no dynamic loading) |
+| `_imp.acquire_lock()`, `release_lock()`, `lock_held()`, `_fix_co_filename()`, `source_hash()`, `extension_suffixes()` | the sandbox's own import lock and code objects, or pure functions | nothing needed |
+| `gc.get_objects()`, `get_referrers()`, `get_referents()` | the sandbox's own objects, possibly half-built | audit hook |
+| `gc.freeze()`, `unfreeze()`, `collect()`, `enable()`, `disable()`, thresholds | the sandbox's own collector | nothing needed |
+| `gc.set_debug()` | collection statistics written through `PySys_WriteStderr`, which falls back to the C stderr (fd 2, the canister's debug log) when `sys.stderr` is None; no audit event | not removable (`gc` can be created afresh); reaches only the write-only debug log, no file and no host state |
+| `_thread.allocate_lock()`, `get_ident()`, `_count()` | Basilisk stub: no threads, locks that never block | nothing needed |
+| `_weakref.getweakrefcount()`, `getweakrefs()`, `proxy()`, `_remove_dead_weakref()` | the sandbox's own objects | nothing needed |
+
+Tests: `tests/subinterp_harness/main.c` ("audit hook: …" checks) — every
+refused event above is attempted from a sandbox; the realm's loader and
+library patterns still work there (modules from text, a finder on
+`sys.meta_path`, a frozen codec import, `__code__` and frame reads); and the
+main interpreter keeps every event after sandboxes ran.
+
 ## E. Step 0.1 record — patch pipeline made fail-loud
 
 - `apply_ic_patches` in `build_cpython_wasm.sh` now delegates to

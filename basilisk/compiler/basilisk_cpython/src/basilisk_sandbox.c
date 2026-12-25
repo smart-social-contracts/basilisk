@@ -617,8 +617,14 @@ static int normalize_hash(const char *in, char out[65]) {
 /* One C audit hook, added at the first spawn, so it is in place before */
 /* any sandbox exists. CPython calls it for every audit event of every */
 /* interpreter; it acts only outside the main interpreter, where it    */
-/* refuses what a sandbox must not do. A sandbox cannot remove a C     */
-/* hook.                                                               */
+/* lets through the events on an allow list and refuses all others. A  */
+/* sandbox cannot remove a C hook.                                     */
+/*                                                                     */
+/* What this does not prove: the sandbox is a CPython subinterpreter   */
+/* in the host's own memory. The hook keeps sandboxed code to what     */
+/* CPython checks (no hand-made code objects, no unchecked unmarshal,  */
+/* no reach into other interpreters through the audited functions),    */
+/* but a bug in CPython itself can still cross that fence.             */
 /* ------------------------------------------------------------------ */
 
 /* Set while spawn is inside Py_NewInterpreterFromConfig. Only CPython's
@@ -632,6 +638,82 @@ static int sandbox_creating = 0;
 static int audit_hook_active = 0;
 static const char AUDIT_PROBE[] = "_basilisk_sandbox.audit_hook_probe";
 
+/* The audit events a sandbox may raise: those of the import system, the
+ * compiler and plain Python, which a realm's loader and legislation
+ * library need. Every other event is refused, "open" among them (files
+ * and descriptors are the host's), and so is any event a later CPython
+ * adds, until it is looked at. Two entries are narrowed in
+ * sandbox_event_allowed. */
+static const char *const sandbox_allowed_events[] = {
+    "import",                   /* importing a module */
+    "compile",                  /* compile(), exec() of text, ast.parse() */
+    "exec",                     /* running compiled or frozen code */
+    "object.__getattr__",       /* reading __code__, tb_frame, f_code, ... */
+    "object.__setattr__",       /* a type's __name__, __bases__, ...;
+                                   never a function's __code__ */
+    "object.__delattr__",
+    "builtins.id",
+    "sys._getframe",
+    "sys._getframemodulename",
+    "sys.unraisablehook",       /* calling the sandbox's own hook */
+    "cpython.PyInterpreterState_Clear", /* its own teardown */
+    "marshal.loads",            /* frozen modules only */
+    NULL
+};
+
+extern const struct _frozen *_PyImport_FrozenBootstrap;
+extern const struct _frozen *_PyImport_FrozenStdlib;
+extern const struct _frozen *_PyImport_FrozenTest;
+
+/* Whether data is exactly the code of a module frozen into the
+ * interpreter image. Every frozen import unmarshals such code (made by the
+ * compiler when the image was built); other bytes could make a code
+ * object the compiler never checked. */
+static int is_frozen_code(PyObject *data) {
+    const struct _frozen *const tables[] = {
+        _PyImport_FrozenBootstrap, _PyImport_FrozenStdlib,
+        _PyImport_FrozenTest, PyImport_FrozenModules};
+    if (!PyBytes_Check(data)) {
+        return 0;
+    }
+    Py_ssize_t size = PyBytes_GET_SIZE(data);
+    for (size_t t = 0; t < sizeof(tables) / sizeof(tables[0]); t++) {
+        for (const struct _frozen *p = tables[t];
+             p != NULL && p->name != NULL; p++) {
+            if (p->code != NULL && (Py_ssize_t)p->size == size &&
+                memcmp(p->code, PyBytes_AS_STRING(data), (size_t)size) == 0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* The arguments are CPython's for its own events, but sandboxed code can
+ * raise any event with any arguments through sys.audit(), so their shape
+ * is checked before they are read. */
+static int sandbox_event_allowed(const char *event, PyObject *args) {
+    int listed = 0;
+    for (int i = 0; sandbox_allowed_events[i] != NULL && !listed; i++) {
+        listed = strcmp(event, sandbox_allowed_events[i]) == 0;
+    }
+    if (!listed || !PyTuple_Check(args)) {
+        return 0;
+    }
+    if (strcmp(event, "marshal.loads") == 0) {
+        return PyTuple_GET_SIZE(args) == 1 &&
+               is_frozen_code(PyTuple_GET_ITEM(args, 0));
+    }
+    if (strcmp(event, "object.__setattr__") == 0) {
+        /* A function's code is what it was compiled with. */
+        PyObject *name = PyTuple_GET_SIZE(args) == 3
+                             ? PyTuple_GET_ITEM(args, 1) : NULL;
+        return name != NULL && PyUnicode_Check(name) &&
+               !PyUnicode_EqualToUTF8(name, "__code__");
+    }
+    return 1;
+}
+
 static int sandbox_audit_hook(const char *event, PyObject *args,
                               void *data) {
     if (strcmp(event, AUDIT_PROBE) == 0) {
@@ -643,14 +725,12 @@ static int sandbox_audit_hook(const char *event, PyObject *args,
         PyThreadState_GetInterpreter(ts) == PyInterpreterState_Main()) {
         return 0;
     }
-    /* Files and file descriptors are the host's ("open" covers open(),
-     * io.open, _io.FileIO by name or by descriptor, and io.open_code). */
-    if (strcmp(event, "open") == 0) {
-        PyErr_Format(PyExc_PermissionError,
-                     "%s is not available in a sandbox", event);
-        return -1;
+    if (sandbox_event_allowed(event, args)) {
+        return 0;
     }
-    return 0;
+    PyErr_Format(PyExc_PermissionError, "%s is not available in a sandbox",
+                 event);
+    return -1;
 }
 
 static int ensure_audit_hook(void) {
@@ -1052,6 +1132,20 @@ static PyObject *sandbox_spawn(PyObject *self, PyObject *args) {
         Py_XDECREF(sys_path);
         for (int i = 0; rc == 0 && streams[i] != NULL; i++) {
             rc = PySys_SetObject(streams[i], Py_None);
+        }
+        /* sys functions that reach past the interpreter without an audit
+         * event: allocator statistics written straight to the C stderr, a
+         * block count summed over all interpreters, and the runtime-wide
+         * perf trampoline (absent on WASI). sys cannot be created afresh,
+         * so removing them is enough. */
+        static const char *const unaudited[] = {
+            "_debugmallocstats", "getallocatedblocks",
+            "activate_stack_trampoline", "deactivate_stack_trampoline",
+            "is_stack_trampoline_active", NULL};
+        for (int i = 0; rc == 0 && unaudited[i] != NULL; i++) {
+            if (PySys_GetObject(unaudited[i]) != NULL) {
+                rc = PySys_SetObject(unaudited[i], NULL);
+            }
         }
         if (rc != 0) {
             capture_error_text(errbuf, sizeof(errbuf));
