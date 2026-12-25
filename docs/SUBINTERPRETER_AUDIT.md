@@ -46,7 +46,9 @@ with `check_multi_interp_extensions = 1` (mandatory when the interpreter has
 its own obmalloc — enforced in `pylifecycle.c:init_interp_settings`), importing
 a single-phase module raises `ImportError` instead of sharing state. So an
 unsafe module in the table below cannot silently break isolation; it breaks
-*functionality* inside the sandbox until converted.
+*functionality* inside the sandbox until converted. (A sandbox can lift this
+check for itself with `_imp._override_multi_interp_extensions_check()`, so it
+is not what keeps the host surface out; see D10 and 3.3.)
 
 ## 3. Module-by-module audit
 
@@ -118,12 +120,13 @@ import system accepts them in isolated interpreters.
 
 **Verdict: do not convert; deliberately withhold.** The sandbox design requires
 that subinterpreters *never* see `_basilisk_ic` — privileged operations go
-through the host-validated `rpc()` stub instead. Its single-phase init is
-actually a defense-in-depth here: even if sandboxed code tries
-`import _basilisk_ic`, the isolated-config import check refuses it. It is
+through the host-validated `rpc()` stub instead. What keeps it out is that
+no sandbox can reach an init function for it: it is not in the inittab, it is
 registered only by direct `sys.modules` insertion in the main interpreter, and
 `sys.modules` is per-interpreter, so a fresh subinterpreter does not inherit
-it. Phase 6 must include a test asserting `import _basilisk_ic` fails inside
+it. (The isolated-config import check would refuse a single-phase module too,
+but a sandbox can lift that check for itself, so it is not the defence.) The
+Cedar module (`_basilisk_cedar`) is registered the same way. Phase 6 must include a test asserting `import _basilisk_ic` fails inside
 the sandbox.
 
 ### 3.4 Other C-level state examined
@@ -240,7 +243,8 @@ There are exactly three sources, with very different subinterpreter behavior:
    `PathFinder` — per-interpreter `sys.path`. Persistent files hold
    application state, so the sandbox must never see them. **Invariant:** the
    spawn primitive sets `sys.path = []` (and leaves `path_hooks` harmless) in
-   every subinterpreter before user code runs.
+   every subinterpreter before user code runs; and no file or file
+   descriptor can be reached from a sandbox at all (D12).
 
 ## B. Two spawn-blocking findings (hard prerequisites, discovered by trace)
 
@@ -836,14 +840,14 @@ host state, or a traceback across the boundary:
 
 | # | Attempt | Outcome |
 |---|---------|---------|
-| a | `import _basilisk_ic` | `ImportError` — single-phase module refused fail-closed by `check_multi_interp_extensions=1` (on host: absent) |
+| a | `import _basilisk_ic` | `ImportError` — the module is not in the inittab and exists only in the main interpreter's `sys.modules`, so a sandbox has no way to create it (corrected: the multi-interpreter check, which a sandbox can lift, is not the defence) |
 | b | `import basilisk` | `ImportError` — shim not frozen/builtin, `sys.path == []` |
 | c | `object.__subclasses__()` walk (full transitive closure) | every reachable class's `__module__` asserted NOT in `{_basilisk_ic, _basilisk_sandbox, basilisk}` — the gadget reaches no host-privileged type |
 | d | `__globals__` / `__builtins__` on reachable callables | a sandbox function's `__globals__` and `__builtins__` expose no host refs; the injected `rpc()` C function has no `__globals__`; `sys.modules` has no privileged surface |
-| e | `__import__` of an unapproved module | `ImportError` for privileged surfaces + a non-frozen name. The **approved set is exactly the frozen/builtin modules** baked into the image; note `os` IS frozen (hence importable), but its dangerous surface is neutered because the underlying `posix` is a Basilisk stub |
+| e | `__import__` of an unapproved module | `ImportError` for privileged surfaces + a non-frozen name. The **approved set is exactly the frozen/builtin modules** baked into the image; `os` IS frozen, hence importable, and the stub `posix` under it refuses every filesystem function outside the main interpreter (corrected: it used to reach the canister's filesystem; see D12) |
 | f | `rpc()` with an action not in `allowed_actions` | `PermissionError` at the C gate, **before** the handler runs |
 | g | re-entrant `rpc()` (handler re-enters the same sandbox) | refused — `in_rpc` latch → `call_in_subinterpreter: re-entrant call` |
-| h | `spawn_subinterpreter` from inside a sandbox | unreachable — `_basilisk_sandbox` import refused by the exec-slot guard |
+| h | `spawn_subinterpreter` from inside a sandbox | unreachable — `_basilisk_sandbox` refuses in its create slot outside the main interpreter (also through `_imp.create_builtin`), and each of its functions refuses there too (corrected: the exec-slot guard alone could be skipped) |
 
 Verified **on host** (`tests/subinterp_harness/main.c`, real subinterpreters
 + real `_basilisk_sandbox`, 7 escape checks) and **on-wasm**
@@ -959,7 +963,7 @@ interpreter's objects, or touches them in a way CPython does not check.
 | `_imp.create_dynamic()`, `exec_dynamic()` | loading a shared library | absent on WASI (no dynamic loading) |
 | `_imp.acquire_lock()`, `release_lock()`, `lock_held()`, `_fix_co_filename()`, `source_hash()`, `extension_suffixes()` | the sandbox's own import lock and code objects, or pure functions | nothing needed |
 | `gc.get_objects()`, `get_referrers()`, `get_referents()` | the sandbox's own objects, possibly half-built | audit hook |
-| `gc.freeze()`, `unfreeze()`, `collect()`, `enable()`, `disable()`, thresholds | the sandbox's own collector | nothing needed |
+| `gc.freeze()`, `unfreeze()`, `collect()`, `enable()`, `disable()`, thresholds | the sandbox's own collector | teardown unfreezes it before finalization (D13) |
 | `gc.set_debug()` | collection statistics written through `PySys_WriteStderr`, which falls back to the C stderr (fd 2, the canister's debug log) when `sys.stderr` is None; no audit event | not removable (`gc` can be created afresh); reaches only the write-only debug log, no file and no host state |
 | `_thread.allocate_lock()`, `get_ident()`, `_count()` | Basilisk stub: no threads, locks that never block | nothing needed |
 | `_weakref.getweakrefcount()`, `getweakrefs()`, `proxy()`, `_remove_dead_weakref()` | the sandbox's own objects | nothing needed |
@@ -969,6 +973,132 @@ refused event above is attempted from a sandbox; the realm's loader and
 library patterns still work there (modules from text, a finder on
 `sys.meta_path`, a frozen codec import, `__code__` and frame reads); and the
 main interpreter keeps every event after sandboxes ran.
+
+## D11. The plain-data boundary, the entry point and the host's module
+
+These close ways out that a code review of 25 Dec 2026 found; the
+harness (`tests/subinterp_harness/main.c`) has a check for each, run under
+AddressSanitizer against a native CPython 3.13.0 built `--without-pymalloc`
+with the repo's patches, and the on-wasm fixture endpoint
+`test_sandbox_hardening` repeats the essential ones.
+
+- **Exact types only.** The marshaller accepts `None`, `bool` and the exact
+  `int`, `float`, `str`, `list`, `tuple` and `dict` (with exact `str` keys),
+  never their subclasses, and refuses a `str` that holds a lone surrogate
+  before it is encoded (its encoding would look up the `"strict"` codec
+  error handler, which a sandbox can replace). So no Python code runs while
+  a value is encoded; references are still held strongly, a container's
+  count is written from the entries actually written, and the decoder keeps
+  its own depth limit.
+- **Entry points are plain functions,** held by a strong reference for the
+  whole call; a bound method, builtin, class or callable instance is
+  refused (`sandbox has no function named ...`). The realm's entry points
+  (its loader, legislation library, codex hooks and extension backends) are
+  all plain functions.
+- **`_basilisk_sandbox` exists in the main interpreter only.** It refuses
+  in its create slot (`_imp.create_builtin()` skips exec slots, and
+  `Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED` could be lifted by the
+  sandbox), and each of its functions refuses outside the main
+  interpreter.
+
+## D12. No files
+
+- The stub `posix`'s `stat`, `lstat`, `getcwd`, `listdir`, `mkdir`,
+  `unlink`, `rmdir` and `rename` refuse with `PermissionError` outside the
+  main interpreter; the module still imports there, as importlib's
+  bootstrap needs it.
+- The audit hook (D10) refuses `open`: `open()`, `io.open`, `_io.FileIO` by
+  name or by descriptor, and `io.open_code`.
+- Spawn drops the standard streams CPython opens on descriptors 0-2 for a
+  new interpreter: `sys.stdin/stdout/stderr` and their `__std*__` originals
+  are `None` in a sandbox, and `print()` there writes nothing.
+- What remains: `gc.set_debug()` statistics can reach the canister's
+  debug log (descriptor 2) through CPython's `PySys_WriteStderr` fallback
+  (D10, reach table). Write-only text, no file, no host state.
+
+## D13. Teardown, cost and memory
+
+- **Teardown is metered and cannot call the host.** `Py_EndInterpreter`
+  runs sandboxed code (finalizers, atexit and weakref callbacks). The meter
+  stays on until the interpreter is gone, with a budget of its own (100,000
+  instructions, also for a spawn with budget 0); the handle is marked
+  closing and `rpc()` refuses. Objects frozen with `gc.freeze()` are
+  unfrozen first, so finalization frees them.
+- **A spent sandbox is reported as spent**, as `instruction budget (N)
+  exhausted`, whatever its exception's `__str__` does;
+  `basilisk.sandbox` maps that text to `BudgetExceeded`.
+- **A memory cap per sandbox** (`memory_limit`, default 64 MiB, 0 lifts
+  it): the bytes the sandbox's code holds at once in CPython's MEM and OBJ
+  domains and in the arena allocator, which gives the frame stack its
+  chunks. Past it an allocation fails with `MemoryError`; a failed call's
+  text then ends with `(memory cap of N bytes reached)` (on that path
+  CPython 3.13.0 can lose the `MemoryError` itself while it unwinds deep
+  frames). The cap is not applied while CPython creates the interpreter,
+  and widened by 8 MiB for the teardown. The wrapped allocators are in
+  place only while a sandbox runs: the main interpreter allocates exactly
+  as before (measured on PocketIC: +0.5% instructions by median on a
+  dict- and list-heavy main-interpreter loop, against +4.4% with the
+  wrapper always installed). It needs CPython's allocators on `malloc`, as
+  the canister's `--without-pymalloc` build has, and spawn refuses
+  otherwise. Sizes measured over the realm's own test suites with real
+  subinterpreters (native 64-bit build; wasm32 objects are smaller): the
+  largest sandbox, the Valencia layered codex, holds 8.28 MiB at its peak,
+  1.72 MiB of it the interpreter itself; the Agora and Syntropia codices
+  2.7 MiB.
+- **What is still not bounded.** The budget counts bytecode instructions;
+  one call into a C builtin is a few instructions however long it runs.
+  The memory cap bounds what such a call allocates, but a call that only
+  computes (`sum(range(10**13))`, `str.count` over a large text) can use up
+  the canister's instruction limit for one message. The message then traps
+  and all its changes roll back; the host cannot catch it, so a hostile
+  sandbox can make every operation that runs it fail, without reaching any
+  data. Host code that must survive such code runs it in a message of its
+  own.
+- **The C stack.** A sandbox can raise its recursion limit; Python-to-
+  Python calls do not use the C stack in 3.13, and the templates link with
+  the stack first (`__stack_pointer` starts at 1 MiB, below all data), so a
+  C-level overflow runs below address 0 and traps instead of writing over
+  static data. Checked on both templates.
+
+## D14. The host-side helper (`basilisk.sandbox`)
+
+- A field with a declared `min` or `max` rejects a float that is not
+  finite (NaN passed both bounds; an infinity passed a bound on its other
+  side).
+- Write-time rules are read once, up front, so a generator, `map` or
+  `filter` applies to every write, not to the first only.
+
+## D15. Open points and follow-up work
+
+- **Instruction counter in the meter.** Charging the canister's own
+  instruction counter (`ic0.performance_counter`) in the meter, every
+  1,024 dispatches, would turn many long C-heavy calls into
+  `BudgetExceeded` instead of a trap (it cannot stop one long C call). It
+  changes patch 0007 and so needs a new CPython artifact revision (`ic2`).
+- **Type version tags (CPython).** Immutable types, also those `_io`,
+  `_struct`, `_functools` and others create at every interpreter start,
+  take version tags from one runtime-wide counter that stops at 131,071
+  and never gives them back (`Objects/typeobject.c`, `assign_version_tag`).
+  After enough spawns, immutable types created or first used afterwards in
+  any interpreter, the main one included, run without the type cache and
+  specialization until the next upgrade. Performance only; a fix needs a
+  CPython patch (`ic2`).
+- **String hash seed.** The hash secret is zero for determinism, and
+  `Py_hash_t` is 32 bits on wasm32, so colliding dict keys can be computed
+  offline. Member JSON parsed in the main interpreter can be made to push
+  one message to its instruction limit (trap, rollback, cycles spent; no
+  data reached). A fix needs a seed shared by the replicas but not public,
+  set before `Py_Initialize`.
+- **`_imp._override_multi_interp_extensions_check()`** cannot be taken
+  away (a fresh `_imp` comes from `create_builtin`); it opens no inittab
+  module, and the reload of `sys` and `builtins` it allows undoes nothing
+  spawn did (D10).
+- **Cedar entity attributes** are not held to serde_json's depth limit of
+  128 (cedar-policy 4.12 parses them with a visitor of its own; on a local
+  PocketIC it decided at 50,000 levels, and 200,000 levels, about 1.4 MB of
+  JSON, ran out of the instructions of one message). A context is held to
+  the limit. Build entity attributes from your own records, not from JSON
+  a member shaped (`tests/fixtures/cedar_json`).
 
 ## E. Step 0.1 record — patch pipeline made fail-loud
 

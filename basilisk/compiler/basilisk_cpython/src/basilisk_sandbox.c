@@ -55,13 +55,14 @@
  *
  * Security invariants (do not weaken without a design review):
  *
- *   1. use_main_obmalloc = 0 — the subinterpreter gets its OWN object
- *      allocator arena. This is what lets Py_EndInterpreter discard the
- *      sandbox heap wholesale, and per CPython (pylifecycle.c,
- *      init_interp_settings) an own-obmalloc interpreter REQUIRES
- *      check_multi_interp_extensions = 1: flipping this to 1 (shared
- *      obmalloc) would both entangle sandbox allocations with host ones and
- *      LIFT the mandatory fail-closed import check. Never flip it.
+ *   1. use_main_obmalloc = 0 — the subinterpreter gets its OWN allocator
+ *      state, and per CPython (pylifecycle.c, init_interp_settings) an
+ *      own-obmalloc interpreter REQUIRES check_multi_interp_extensions = 1:
+ *      flipping this to 1 (shared obmalloc) would both entangle sandbox
+ *      allocations with host ones and LIFT the import check. Never flip
+ *      it. On this build (--without-pymalloc) there is no arena to drop:
+ *      Py_EndInterpreter frees the sandbox's objects as finalization
+ *      collects them (teardown_handle unfreezes frozen ones first).
  *   2. check_multi_interp_extensions = 1 — single-phase C extensions are
  *      REFUSED at import inside the sandbox. A sandbox can lift this check
  *      for itself with _imp._override_multi_interp_extensions_check(), so
@@ -245,10 +246,14 @@ extern uint64_t _PyBasilisk_MeterUsed(PyThreadState *tstate);
 /* CPython's own gc.unfreeze(), for one interpreter. */
 extern void _PyGC_Unfreeze(PyInterpreterState *interp);
 
-/* Default per-spawn budget: 10M bytecode instructions. Far above any
- * legitimate extension/rule evaluation, far below what could stall a
- * canister message. Explicit budget=0 disables metering (host's choice,
- * e.g. for trusted rule modules — sandboxed code cannot influence it). */
+/* Default per-spawn budget: 10M bytecode instructions, far above any
+ * legitimate extension/rule evaluation. It counts bytecode only: one call
+ * into a C builtin is a few instructions however long it runs, so it does
+ * not bound the canister instructions a sandbox spends. The memory cap
+ * bounds what such a call allocates, and the canister's per-message
+ * instruction limit is the last bound (the message traps and rolls back).
+ * Explicit budget=0 disables metering (host's choice, e.g. for trusted
+ * rule modules — sandboxed code cannot influence it). */
 #define SANDBOX_DEFAULT_BUDGET 10000000ULL
 
 /* Budget of a sandbox's teardown, whatever its own budget was (0
@@ -1859,12 +1864,14 @@ static PyObject *sandbox_memory_pages(PyObject *self, PyObject *args) {
 
 static PyMethodDef sandbox_methods[] = {
     {"spawn_subinterpreter", sandbox_spawn, METH_VARARGS,
-     "spawn_subinterpreter(source_code, content_hash) -> handle\n"
+     "spawn_subinterpreter(source_code, content_hash, context_id='',\n"
+     "    allowed_actions=(), rpc_handler=None, budget=10_000_000,\n"
+     "    memory_limit=64 MiB) -> handle\n"
      "Verify hash against the approved registry, spawn an isolated\n"
      "subinterpreter and execute source_code in it."},
     {"close_subinterpreter", sandbox_close, METH_VARARGS,
-     "close_subinterpreter(handle)\nTear down the subinterpreter and "
-     "discard its heap."},
+     "close_subinterpreter(handle)\nTear down the subinterpreter; its "
+     "objects are freed."},
     {"call_in_subinterpreter", sandbox_call, METH_VARARGS,
      "call_in_subinterpreter(handle, function_name, kwargs=None) -> plain "
      "data\nCall a top-level function defined by the sandboxed source; "

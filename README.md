@@ -107,13 +107,14 @@ Both endpoints can be overridden with custom implementations (e.g. custom guards
 
 ## Sandboxing Untrusted Code
 
-Run untrusted or semi-trusted Python (user-supplied extensions, rule modules) inside an **isolated CPython subinterpreter**. The sandbox has its own heap and GIL, an empty `sys.path`, and cannot import the privileged host surface — code inside it can only compute and talk back through a capability-gated `rpc()` bridge you control. Data crossing the boundary is **plain data only** (`None`/`bool`/`int`/`float`/`str`/`list`/`dict`), deep-copied in both directions; no live object references cross.
+Run untrusted or semi-trusted Python (user-supplied extensions, rule modules) inside an **isolated CPython subinterpreter**. The sandbox has its own interpreter state and GIL, an empty `sys.path`, no files, and cannot import the privileged host surface — code inside it can only compute and talk back through a capability-gated `rpc()` bridge you control. Data crossing the boundary is **plain data only** (the exact types `None`/`bool`/`int`/`float`/`str`/`list`/`dict`, not their subclasses), deep-copied in both directions; no live object references cross.
 
 Key properties:
 
 - **Content-hash allow-list** — a subinterpreter only runs source whose SHA-256 you explicitly approved host-side.
-- **Deterministic instruction budget** — sandboxed code is metered in the interpreter's dispatch loop (bytecode instructions, never wall-clock); exceeding the budget raises `BudgetExceeded`. The main interpreter is never metered.
-- **Isolation by construction** — `_basilisk_ic` and the spawn primitive itself are refused fail-closed inside the sandbox; the dangerous native surface (real filesystem, sockets, subprocesses) is simply absent, not denylisted.
+- **Deterministic instruction budget** — sandboxed code is metered in the interpreter's dispatch loop (bytecode instructions, never wall-clock); exceeding the budget raises `BudgetExceeded`. The main interpreter is never metered. One call into a C builtin counts as a few instructions however long it runs, so the canister's own per-message limit remains the last bound.
+- **Memory cap** — what the sandbox's code holds at once is capped (`memory_limit`, default 64 MiB); past it allocations raise `MemoryError`.
+- **Isolation by construction** — `_basilisk_ic` exists only in the main interpreter and the spawn primitive refuses outside it; sockets and subprocesses are not compiled in; the filesystem functions and `open()` refuse in a sandbox; an audit hook lets through only the events plain Python needs (no hand-made code objects, no reach into other interpreters). See [SECURITY.md](SECURITY.md) for what this does not prove.
 
 ### Simple example
 

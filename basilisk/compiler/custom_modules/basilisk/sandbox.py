@@ -30,30 +30,34 @@ Security model / trust boundary (read this first)
 --------------------------------------------------
 
 The isolation guarantee is **capability + absence-by-construction**, NOT an
-import denylist. Two points an external reviewer usually asks about:
+import denylist:
 
 1. **The "approved set" of importable modules is exactly CPython's
    frozen/builtin modules** — the ones baked into the interpreter image.
    Anything that needs ``sys.path`` (arbitrary on-disk code) cannot import,
-   because the sandbox runs with ``sys.path == []``; and single-phase C
-   extensions — including the entire privileged host surface
-   (``_basilisk_ic``) and the spawn primitive (``_basilisk_sandbox``) — are
-   refused *fail-closed* by CPython itself under
-   ``check_multi_interp_extensions=1``. There is no denylist to keep in
-   sync.
+   because the sandbox runs with ``sys.path == []``. The privileged host
+   surface (``_basilisk_ic``) is not in the image's module table at all: the
+   host creates it in the main interpreter only, so no sandbox can create
+   it. The spawn primitive (``_basilisk_sandbox``) refuses to exist outside
+   the main interpreter.
 
-2. **``import os`` SUCCEEDS inside a sandbox, and that is fine.** ``os`` is
-   part of CPython's default *frozen* module set, so it is importable in any
-   subinterpreter regardless of ``sys.path`` — it is in the approved set by
-   virtue of being frozen, not because anything explicitly allowed it. The
-   safety does not come from blocking the ``os`` import; it comes from the
-   dangerous *native* surface being **absent by construction**: this build's
-   ``posix`` is a Basilisk stub, and modules like ``_socket`` / ``_subprocess``
-   / ``ctypes`` backends are not compiled in at all. So ``os`` exposes no real
-   filesystem, no subprocess spawning, and no sockets — there is nothing
-   underneath it to reach. The trust model is: *approved set = frozen/builtin
-   modules; the dangerous native surface is simply not present, rather than
-   denylisted.*
+2. **``import os`` succeeds inside a sandbox; the filesystem does not.**
+   ``os`` is frozen, so it imports in any subinterpreter. This build's
+   ``posix`` is a Basilisk stub whose filesystem functions refuse outside
+   the main interpreter, ``open()`` and ``_io`` are refused by the sandbox's
+   audit hook, and the standard streams are gone. Sockets, subprocesses and
+   ``ctypes`` are not compiled in at all.
+
+3. **An audit hook** lets through only the events that the import system,
+   the compiler and plain Python raise; it refuses, among others, hand-made
+   code objects and the functions that reach other interpreters.
+
+4. **Cost:** a deterministic bytecode budget and a memory cap per sandbox.
+   One call into a C builtin counts as a few instructions however long it
+   runs; the canister's per-message instruction limit is the last bound.
+
+A subinterpreter shares the canister's memory with the host interpreter: it
+is a strong fence, not a proof against every bug in CPython.
 
 The reflection/escape tests (host harness ``tests/subinterp_harness`` and the
 on-wasm ``test_reflection_escape`` fixture endpoint) exercise this boundary
