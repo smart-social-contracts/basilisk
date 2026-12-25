@@ -81,7 +81,9 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
 - In a project of several canisters under one `src/`, a canister's methods and hooks (their kind, guard, arguments
   and result) come from its own directory alone; the other canisters' files only resolve types. A method defined
   inside an `if`, `try` or `with` block could take its metadata from another canister's method of the same name,
-  without its guard. One name defined twice in a canister with a different guard or kind stops the build.
+  without its guard. One name defined twice in a canister with a different guard or kind stops the build, and so do
+  a lifecycle hook defined twice (the last one replaced the others) and a method or hook defined inside a class or
+  another function (it was exported under its bare name, which the canister then looked up among its globals).
 - Releases are signed. A release carries `checksums.txt` with a detached signature by the release key, and the wheel
   and sdist reach PyPI only from `release-verify.yml`, which checks the signature again, downloads only the files
   `checksums.txt` lists, compares their sha256 and runs in the `pypi` environment. `publish.yml`, which uploaded with a

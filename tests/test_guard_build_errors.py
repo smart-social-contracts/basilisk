@@ -53,3 +53,25 @@ def test_without_the_check_the_methods_are_still_read():
         "@update(guard=auth.only_owner)\ndef a() -> str: ...\n", check_guards=False
     )
     assert [m["name"] for m in methods] == ["a"] and "guard" not in methods[0]
+
+
+@pytest.mark.parametrize("source", [
+    "class Api:\n    @update\n    def b(self) -> str: ...\n",
+    "def make():\n    @update\n    def b() -> str: ...\n    return b\n",
+])
+def test_a_method_inside_a_class_or_function_stops_the_build(source):
+    with pytest.raises(GuardError, match=r"@update on b\(\): a method or hook must be a function of the module"):
+        guards(source)
+
+
+def test_a_method_inside_a_module_level_block_is_kept():
+    found, _ = guards(
+        "try:\n    import x\nexcept ImportError:\n    pass\nelse:\n"
+        "    if True:\n        @update(guard=only_owner)\n        def b() -> str: ...\n"
+    )
+    assert found == {"b": "only_owner"}
+
+
+def test_a_hook_defined_twice_stops_the_build():
+    with pytest.raises(GuardError, match=r"@init is defined more than once, on a\(\) and on b\(\)"):
+        guards("@init\ndef a(): ...\n@init\ndef b(): ...\n")

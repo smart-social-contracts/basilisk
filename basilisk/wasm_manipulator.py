@@ -1222,6 +1222,21 @@ def extract_methods_from_python(
 
     guard_errors = []
 
+    # Functions defined at module level, also inside if/try/with/for blocks,
+    # but not inside a class or another function: the canister calls a
+    # method by its name among the module's globals.
+    module_level = set()
+    pending = list(tree.body)
+    while pending:
+        stmt = pending.pop()
+        if isinstance(stmt, ast.FunctionDef):
+            module_level.add(stmt)
+        elif not isinstance(stmt, (ast.ClassDef, ast.AsyncFunctionDef)):
+            for field in ("body", "orelse", "finalbody", "handlers", "cases"):
+                for child in getattr(stmt, field, None) or ():
+                    if isinstance(child, (ast.stmt, ast.excepthandler, ast.match_case)):
+                        pending.append(child)
+
     for node in ast.walk(tree):
         if not isinstance(node, ast.FunctionDef):
             continue
@@ -1276,6 +1291,13 @@ def extract_methods_from_python(
         if method_type is None:
             continue
 
+        if node not in module_level:
+            guard_errors.append(
+                f"@{method_type} on {node.name}(): a method or hook must be a function of the module, "
+                "not one defined inside a class or another function"
+            )
+            continue
+
         params = []
         for arg in node.args.args:
             param_name = arg.arg
@@ -1328,6 +1350,11 @@ def extract_methods_from_python(
         if method_type in ("query", "update", "composite_query"):
             methods.append(entry)
         else:
+            if method_type in lifecycle:
+                guard_errors.append(
+                    f"@{method_type} is defined more than once, on {lifecycle[method_type]['name']}() and on "
+                    f"{node.name}(); keep one"
+                )
             lifecycle[method_type] = entry
 
     # One name defined more than once (in an if/else, or in two files of the
