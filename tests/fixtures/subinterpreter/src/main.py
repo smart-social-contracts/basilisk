@@ -838,6 +838,19 @@ def test_sandbox_hardening() -> Vec[str]:
     finally:
         sb.close_subinterpreter(hd)
 
+    err = _spawn_ok(
+        "import _imp\n"
+        "class Spec:\n"
+        "    name = '_basilisk_sandbox'\n"
+        "try:\n"
+        "    _imp.create_builtin(Spec())\n"
+        "    created = True\n"
+        "except ImportError:\n"
+        "    created = False\n"
+        "assert not created, '_basilisk_sandbox created'\n")
+    results.append("PASS _imp.create_builtin cannot create the sandbox module"
+                   if err is None else f"FAIL create_builtin: {err}")
+
     return results
 
 

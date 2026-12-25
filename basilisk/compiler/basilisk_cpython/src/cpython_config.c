@@ -656,14 +656,52 @@ extern PyObject* PyMarshal_Init(void);
 extern PyObject* PyInit__imp(void);
 extern PyObject* _PyWarnings_Init(void);
 
-/* Subinterpreter sandbox primitive (basilisk_sandbox.c). Its Py_mod_exec
- * slot refuses to initialize anywhere but the MAIN interpreter, so listing
- * it in the (global) inittab does not expose it to sandboxed code. */
+/* Subinterpreter sandbox primitive (basilisk_sandbox.c). Its create slot
+ * refuses anywhere but the MAIN interpreter, and so does each of its
+ * functions, so listing it in the (global) inittab does not expose it to
+ * sandboxed code. */
 extern PyObject* PyInit__basilisk_sandbox(void);
 
 /* dynload_shlib.o removed — no shared library loading on WASI/IC */
 const char *_PyImport_DynLoadFiletab[] = { NULL };
 
+/* What each module gives a sandbox, and why a sandbox may have it.
+ *
+ * Every module below is multi-phase and declares per-interpreter GIL
+ * support: each interpreter gets its own instance and its own state. A
+ * sandbox can make a fresh instance of any of them with
+ * _imp.create_builtin(), so a module whose functions must not work in a
+ * sandbox has to refuse there itself; removing an attribute is not enough.
+ * _imp._override_multi_interp_extensions_check() lets a sandbox switch off
+ * check_multi_interp_extensions for itself; that opens nothing while every
+ * entry here is multi-phase. _basilisk_ic and the Cedar module are not in
+ * this table: the host creates them in the main interpreter's sys.modules
+ * only, so no sandbox can create them.
+ *
+ *   posix        needed when any interpreter is created (importlib's
+ *                bootstrap imports it); its functions reach the canister's
+ *                filesystem.
+ *   _io          needed when any interpreter is created (sys streams,
+ *                open()); StringIO and BytesIO work in memory.
+ *   _abc _codecs _functools _string _struct _typing _json
+ *                computation on the objects passed in; any state is the
+ *                interpreter's own.
+ *   _stat errno  constants and predicates on numbers.
+ *   _collections _operator _sre _signal
+ *                empty stubs.
+ *   _thread      stub: no threads, locks that never block. importlib's
+ *                bootstrap needs it in every interpreter.
+ *   _weakref     weak references to the interpreter's own objects.
+ *   atexit       callbacks of the interpreter itself, run at its teardown.
+ *   gc           the interpreter's own collector.
+ *   marshal      conversion of the interpreter's own objects to bytes and
+ *                back; importlib's bootstrap needs it.
+ *   _imp         the import system's builtin and frozen-module loader. No
+ *                dynamic loading on WASI (create_dynamic is absent).
+ *   _warnings    the interpreter's own warning filters.
+ *   _basilisk_sandbox
+ *                refuses to exist outside the main interpreter.
+ */
 struct _inittab _PyImport_Inittab[] = {
     /* Core modules for Py_Initialize */
     {"posix", PyInit_posix},
@@ -691,7 +729,7 @@ struct _inittab _PyImport_Inittab[] = {
     {"_json", PyInit__json},
 
     /* Sandbox spawn/teardown primitive — main interpreter ONLY (enforced
-     * by the module's own exec-slot guard) */
+     * by the module's own create slot and by each of its functions) */
     {"_basilisk_sandbox", PyInit__basilisk_sandbox},
 
     /* Internal modules (always needed by interpreter core) */

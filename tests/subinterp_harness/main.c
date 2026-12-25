@@ -809,6 +809,70 @@ int main(void) {
         "sb.close_subinterpreter(sb.spawn_subinterpreter(src, h))\n"
     ) == 0, "escape: spawn primitive unreachable inside a sandbox");
 
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        /* _imp.create_builtin() makes a module without its exec slots, and
+         * the multi-interpreter check can be lifted from inside: the
+         * module refuses in its create slot. */
+        "src = ('import _imp\\n'\n"
+        "       '_imp._override_multi_interp_extensions_check(-1)\\n'\n"
+        "       'class Spec:\\n'\n"
+        "       '    name = \"_basilisk_sandbox\"\\n'\n"
+        "       'try:\\n'\n"
+        "       '    _imp.create_builtin(Spec())\\n'\n"
+        "       '    created = True\\n'\n"
+        "       'except ImportError as e:\\n'\n"
+        "       '    created = False\\n'\n"
+        "       '    assert \"main interpreter\" in str(e), e\\n'\n"
+        "       'assert not created, \"_basilisk_sandbox created\"\\n')\n"
+        "h = sb.sha256(src)\n"
+        "sb.approve_hash(h)\n"
+        "sb.close_subinterpreter(sb.spawn_subinterpreter(src, h))\n"
+    ) == 0, "escape: _imp.create_builtin cannot create _basilisk_sandbox");
+
+    /* Each function of _basilisk_sandbox refuses outside the main
+     * interpreter, even when it is reached as an object. */
+    {
+        static const char *const names[] = {
+            "spawn_subinterpreter", "close_subinterpreter",
+            "call_in_subinterpreter", "approve_hash", "revoke_hash",
+            "sha256", "wasm_memory_pages", NULL};
+        PyObject *fns[8] = {NULL};
+        PyObject *mod = PyImport_ImportModule("_basilisk_sandbox");
+        int ok = mod != NULL;
+        for (int i = 0; ok && names[i] != NULL; i++) {
+            fns[i] = PyObject_GetAttrString(mod, names[i]);
+            ok = fns[i] != NULL;
+        }
+        PyThreadState *sub_ts = NULL;
+        PyInterpreterConfig config = sandbox_config();
+        PyThreadState_Swap(NULL);
+        if (ok && !PyStatus_Exception(
+                      Py_NewInterpreterFromConfig(&sub_ts, &config))) {
+            for (int i = 0; names[i] != NULL; i++) {
+                PyObject *r = PyObject_CallNoArgs(fns[i]);
+                int refused = r == NULL &&
+                              PyErr_ExceptionMatches(PyExc_PermissionError);
+                if (!refused) {
+                    printf("  %s did not refuse\n", names[i]);
+                    ok = 0;
+                }
+                Py_XDECREF(r);
+                PyErr_Clear();
+            }
+            Py_EndInterpreter(sub_ts);
+        } else {
+            ok = 0;
+        }
+        PyThreadState_Swap(main_ts);
+        for (int i = 0; names[i] != NULL; i++) {
+            Py_XDECREF(fns[i]);
+        }
+        Py_XDECREF(mod);
+        CHECK(ok, "escape: every _basilisk_sandbox function refuses "
+                  "outside the main interpreter");
+    }
+
     /* --- Repeated spawn/teardown: per-module state lifecycle smoke --- */
     {
         int cycles_ok = 1;

@@ -54,12 +54,16 @@
  *      check_multi_interp_extensions = 1: flipping this to 1 (shared
  *      obmalloc) would both entangle sandbox allocations with host ones and
  *      LIFT the mandatory fail-closed import check. Never flip it.
- *   2. check_multi_interp_extensions = 1 — single-phase C extensions
- *      (including _basilisk_ic, the entire privileged host surface) are
- *      REFUSED at import inside the sandbox. This is enforced fail-closed by
- *      CPython itself, not by a deny-list we maintain.
- *   3. This module is importable from the MAIN interpreter only (guard in
- *      the Py_mod_exec slot). Sandboxed code therefore cannot reach the
+ *   2. check_multi_interp_extensions = 1 — single-phase C extensions are
+ *      REFUSED at import inside the sandbox. A sandbox can lift this check
+ *      for itself with _imp._override_multi_interp_extensions_check(), so
+ *      it is not what keeps the host surface out: every module in the
+ *      inittab is multi-phase (see cpython_config.c), and _basilisk_ic is
+ *      not in the inittab at all — the host creates it in the main
+ *      interpreter's sys.modules only.
+ *   3. This module exists in the MAIN interpreter only: its create slot
+ *      refuses anywhere else, and each of its functions refuses outside
+ *      the main interpreter too. Sandboxed code therefore cannot reach the
  *      spawn primitive to nest interpreters or manage the hash registry.
  *   4. Communication is plain data only. Phase 2 crosses only str (source,
  *      hash), int (handle), and error TEXT. Phase 3's rpc()/result
@@ -790,7 +794,23 @@ static PyMethodDef sandbox_rpc_def = {
     "interpreter boundary."
 };
 
+/* The handle table and the hash registry are the host's: every function
+ * of this module refuses outside the main interpreter, whichever way a
+ * sandbox might have reached it. */
+static int require_main(void) {
+    if (PyInterpreterState_Get() == PyInterpreterState_Main()) {
+        return 0;
+    }
+    PyErr_SetString(PyExc_PermissionError,
+                    "_basilisk_sandbox is only available in the main "
+                    "interpreter");
+    return -1;
+}
+
 static PyObject *sandbox_spawn(PyObject *self, PyObject *args) {
+    if (require_main() != 0) {
+        return NULL;
+    }
     const char *source;
     const char *content_hash;
     const char *context_id = "";
@@ -1034,6 +1054,9 @@ static PyObject *sandbox_spawn(PyObject *self, PyObject *args) {
 }
 
 static PyObject *sandbox_close(PyObject *self, PyObject *args) {
+    if (require_main() != 0) {
+        return NULL;
+    }
     int idx;
     if (!PyArg_ParseTuple(args, "i", &idx)) {
         return NULL;
@@ -1051,8 +1074,7 @@ static PyObject *sandbox_close(PyObject *self, PyObject *args) {
                      idx);
         return NULL;
     }
-    PyThreadState *main_ts = PyThreadState_Get();
-    teardown_handle(&sandbox_handles[idx], main_ts);
+    teardown_handle(&sandbox_handles[idx], sandbox_handles[idx].main_tstate);
     Py_RETURN_NONE;
 }
 
@@ -1065,6 +1087,9 @@ static PyObject *sandbox_close(PyObject *self, PyObject *args) {
  * the agreed design — no json module involved) with main active. Sandbox
  * exceptions cross as text-only RuntimeError. */
 static PyObject *sandbox_call(PyObject *self, PyObject *args) {
+    if (require_main() != 0) {
+        return NULL;
+    }
     int idx;
     const char *func_name;
     PyObject *kwargs = NULL;
@@ -1171,6 +1196,9 @@ static PyObject *sandbox_call(PyObject *self, PyObject *args) {
 }
 
 static PyObject *sandbox_approve_hash(PyObject *self, PyObject *args) {
+    if (require_main() != 0) {
+        return NULL;
+    }
     const char *hex;
     if (!PyArg_ParseTuple(args, "s", &hex)) {
         return NULL;
@@ -1195,6 +1223,9 @@ static PyObject *sandbox_approve_hash(PyObject *self, PyObject *args) {
 }
 
 static PyObject *sandbox_revoke_hash(PyObject *self, PyObject *args) {
+    if (require_main() != 0) {
+        return NULL;
+    }
     const char *hex;
     if (!PyArg_ParseTuple(args, "s", &hex)) {
         return NULL;
@@ -1219,6 +1250,9 @@ static PyObject *sandbox_revoke_hash(PyObject *self, PyObject *args) {
 /* sha256 of a str — exposed so host code / tests can compute content
  * hashes without hashlib (which is not compiled into this build). */
 static PyObject *sandbox_sha256(PyObject *self, PyObject *args) {
+    if (require_main() != 0) {
+        return NULL;
+    }
     const char *data;
     Py_ssize_t len;
     if (!PyArg_ParseTuple(args, "s#", &data, &len)) {
@@ -1233,6 +1267,9 @@ static PyObject *sandbox_sha256(PyObject *self, PyObject *args) {
  * memory soak measurements: linear memory never shrinks, so this IS the
  * high-water mark. */
 static PyObject *sandbox_memory_pages(PyObject *self, PyObject *args) {
+    if (require_main() != 0) {
+        return NULL;
+    }
 #if defined(__wasm__)
     return PyLong_FromLong((long)__builtin_wasm_memory_size(0));
 #else
@@ -1264,23 +1301,29 @@ static PyMethodDef sandbox_methods[] = {
     {NULL, NULL, 0, NULL}
 };
 
-/* Main-interpreter-only guard (security invariant 3 in the header). */
-static int sandbox_exec(PyObject *module) {
+/* Main-interpreter-only guard (security invariant 3 in the header). It is
+ * the create slot, not the exec slot, because _imp.create_builtin() creates
+ * a module without running its exec slots; and it does not rely on
+ * Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED, which a sandbox can lift for
+ * itself with _imp._override_multi_interp_extensions_check(). */
+static PyObject *sandbox_create(PyObject *spec, PyModuleDef *def) {
     if (PyInterpreterState_Get() != PyInterpreterState_Main()) {
         PyErr_SetString(PyExc_ImportError,
                         "_basilisk_sandbox is only available in the main "
                         "interpreter");
-        return -1;
+        return NULL;
     }
-    return 0;
+    PyObject *name = PyObject_GetAttrString(spec, "name");
+    if (name == NULL) {
+        return NULL;
+    }
+    PyObject *module = PyModule_NewObject(name);
+    Py_DECREF(name);
+    return module;
 }
 
 static PyModuleDef_Slot sandbox_slots[] = {
-    {Py_mod_exec, sandbox_exec},
-    /* NOT_SUPPORTED would also block the main-interpreter import under some
-     * configs; the exec-slot guard above is the enforcement mechanism, and
-     * multiple-interpreters support here refers to the module machinery,
-     * which is fine. */
+    {Py_mod_create, sandbox_create},
     {Py_mod_multiple_interpreters, Py_MOD_PER_INTERPRETER_GIL_SUPPORTED},
     {0, NULL}
 };

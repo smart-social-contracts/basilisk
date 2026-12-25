@@ -148,7 +148,8 @@ def test_metering(canister):
 
 def test_sandbox_hardening(canister):
     """What the sandbox refuses at its edges: only exact plain types cross
-    the boundary; only plain functions are entry points."""
+    the boundary; only plain functions are entry points; the sandbox
+    module exists in the main interpreter only."""
     raw = call_canister(
         canister, "test_sandbox_hardening", example_dir=EXAMPLE_DIR
     )
@@ -156,6 +157,7 @@ def test_sandbox_hardening(canister):
     for needle in (
         "PASS a list subclass does not cross the boundary",
         "PASS a bound method is not an entry point",
+        "PASS _imp.create_builtin cannot create the sandbox module",
     ):
         assert needle in raw, f"missing/failed: {raw}"
 
