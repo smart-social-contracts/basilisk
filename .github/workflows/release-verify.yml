@@ -44,7 +44,7 @@ jobs:
       id-token: write
     steps:
       - name: Check out the release key
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: smart-social-contracts/.github
           ref: 770dd2d252a20fd8f17dbab3c8dc21ae57678ea9
@@ -64,9 +64,19 @@ jobs:
           export GNUPGHOME=$(mktemp -d)
           gpg --batch --quiet --import org/pgp-key.asc
           gpg --batch --status-fd 3 --verify signed/checksums.txt.asc signed/checksums.txt 3>status
-          signer=$(awk '$2 == "VALIDSIG" { print $NF }' status)
+          # gpg exits 0 for a signature by an expired key: read its status lines.
+          refused=$(grep -E '^\[GNUPG:\] (EXPSIG|EXPKEYSIG|REVKEYSIG|BADSIG|ERRSIG|KEYEXPIRED|KEYREVOKED|SIGEXPIRED)( |$)' status || true)
+          if [ -n "$refused" ]; then
+            echo "::error::checksums.txt.asc is not a valid signature: $refused"
+            exit 1
+          fi
+          if ! grep -qE '^\[GNUPG:\] GOODSIG ' status; then
+            echo "::error::checksums.txt.asc holds no good signature"
+            exit 1
+          fi
+          signer=$(awk '$2 == "VALIDSIG" { print $NF }' status | sort -u)
           if [ "$signer" != "$FPR" ]; then
-            echo "::error::checksums.txt is not signed by $FPR (got '${signer:-none}')"
+            echo "::error::checksums.txt is not signed by $FPR alone (got '${signer:-none}')"
             exit 1
           fi
 
