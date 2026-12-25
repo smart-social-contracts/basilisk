@@ -2,7 +2,7 @@
 
 Notable changes to ic-basilisk. Releases before 0.15.2 are described on their GitHub release pages.
 
-## 0.15.2 (unreleased)
+## 0.15.2
 
 ### Changed
 
