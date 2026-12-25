@@ -3,7 +3,7 @@
 | What | Where its numbers come from |
 |---|---|
 | `os.urandom`, `secrets`, `uuid.uuid4`, `random.SystemRandom` | The canister's cryptographic generator (ChaCha, in the WASI polyfill), seeded with all 32 bytes of the management canister's `raw_rand`. Use these for keys, tokens, nonces and ids that must not be guessed. |
-| `random` (`random.random`, `randint`, `choice`, `Random()`) | A Mersenne Twister, seeded with the same 32 bytes. Fine for sampling and games, not for secrets: enough of its output gives away the rest. `random.seed(x)` uses all of `x` and gives the same numbers as CPython for the same int. |
+| `random` (`random.random`, `randint`, `choice`, `Random()`) | A Mersenne Twister, seeded with 32 bytes drawn from the cryptographic generator once that is seeded; `raw_rand`'s bytes key that generator alone, and no Python object holds them. Fine for sampling and games, not for secrets: enough of its output gives away the rest of its own output. `random.seed(x)` uses all of `x` and gives the same numbers as CPython for the same int. |
 
 ## Before the generator is seeded
 

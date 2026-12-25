@@ -181,10 +181,26 @@ pub fn randomness_seeded() -> bool {
 fn seed_randomness_soon(delay: std::time::Duration) {
     ic_cdk_timers::set_timer(delay, || {
         ic_cdk::spawn(async move {
-            let result: ic_cdk::api::call::CallResult<(Vec<u8>,)> =
-                ic_cdk::api::management_canister::main::raw_rand().await;
+            // The reply is read raw, so that every copy of its bytes is ours to wipe.
+            let empty_args = [0x44, 0x49, 0x44, 0x4c, 0x00, 0x00]; // DIDL, no arguments
+            let result = ic_cdk::api::call::call_raw(
+                candid::Principal::management_canister(),
+                "raw_rand",
+                empty_args,
+                0,
+            )
+            .await;
             match result {
-                Ok((randomness,)) => seed_randomness(&randomness),
+                Ok(mut reply) => {
+                    match candid::decode_one::<Vec<u8>>(&reply) {
+                        Ok(mut key) => seed_randomness(&mut key),
+                        Err(err) => {
+                            ic_cdk::println!("raw_rand replied with something else, asking again in a second: {}", err);
+                            seed_randomness_soon(std::time::Duration::from_secs(1));
+                        }
+                    }
+                    wipe(&mut reply);
+                }
                 Err(err) => {
                     ic_cdk::println!("raw_rand failed, asking again in a second: {:?}", err);
                     seed_randomness_soon(std::time::Duration::from_secs(1));
@@ -194,22 +210,29 @@ fn seed_randomness_soon(delay: std::time::Duration) {
     });
 }
 
-/// Seed the cryptographic generator behind os.urandom (ChaCha, in the WASI
-/// polyfill) with all of `randomness`, and Python's `random` with all of it.
-fn seed_randomness(randomness: &[u8]) {
-    ic_wasi_polyfill::init_seed(randomness);
+/// Key the cryptographic generator behind os.urandom (ChaCha, in the WASI
+/// polyfill) with all of `key`, which is then overwritten: no Python object
+/// ever holds it. Python's `random` is seeded afterwards from that generator
+/// (random.seed() draws 32 bytes from os.urandom), never with the key.
+fn seed_randomness(key: &mut [u8]) {
+    ic_wasi_polyfill::init_seed(key);
+    wipe(key);
     unsafe {
         RANDOMNESS_SEEDED = true;
     }
     let interpreter = unsafe { crate::INTERPRETER_OPTION.as_mut() }
         .expect("SystemError: missing python interpreter");
-    let seed_code = format!(
-        "import random; random.seed(int.from_bytes(bytes([{}]), 'big'))",
-        randomness.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",")
-    );
-    if let Err(e) = interpreter.run_code_string(&seed_code) {
+    if let Err(e) = interpreter.run_code_string("import random; random.seed()") {
         ic_cdk::println!("Warning: failed to seed random: {}", e.to_rust_err_string());
     }
+}
+
+/// Overwrite `bytes` with zeros, in a way the compiler keeps.
+fn wipe(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 /// The basilisk Python shim — sets up type aliases, decorators, and Principal class.

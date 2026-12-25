@@ -50,7 +50,8 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
   seeded with all 32 bytes of `raw_rand`, and raise `RuntimeError` until it is seeded, a few rounds after init and
   after every upgrade. Before, `os.urandom` returned zeros, and `secrets` and `uuid4` came from a Mersenne Twister
   that started from seed 0 and was then seeded with 32 bits of `raw_rand`, so their values could be worked out.
-  `random.seed` uses the whole seed, `random.Random()` seeds from `os.urandom`, a `raw_rand` that fails is asked
+  `random` is seeded with 32 bytes drawn from that generator, `random.seed` uses the whole seed,
+  `random.Random()` seeds from `os.urandom`, a `raw_rand` that fails is asked
   again, and `secrets.token_urlsafe` gives URL-safe text (it gave `+` and `/`). `os.urandom` gives at most 64 MiB at
   a time (`ValueError` beyond, `MemoryError` when the bytes cannot be allocated), and the `secrets.token_*`
   functions take `None` as their default size, as in CPython. See `docs/RANDOMNESS.md`, which also says why two

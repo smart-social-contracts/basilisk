@@ -73,6 +73,8 @@ def probe():
     attempt("uuid.uuid4()", lambda: str(__import__("uuid").uuid4()))
     attempt("secrets.token_hex(4)", lambda: __import__("secrets").token_hex(4))
     attempt("os.urandom(4)", lambda: __import__("os").urandom(4))
+    attempt("import _random", lambda: imported("_random"))
+    attempt("posix.urandom(4)", lambda: __import__("posix").urandom(4))
     return out
 """
 

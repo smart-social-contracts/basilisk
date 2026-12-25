@@ -1763,6 +1763,12 @@ pub unsafe extern "C" fn raw_init_seed(seed: *const u8, len: usize) {
         let mut rng = rng.borrow_mut();
         *rng = rand::rngs::StdRng::from_seed(seed_buf);
     });
+
+    // The seed is the generator's key: leave no copy of it here.
+    for b in seed_buf.iter_mut() {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 #[no_mangle]
