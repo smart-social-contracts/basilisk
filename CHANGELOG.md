@@ -22,19 +22,15 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
 - Decoding has limits, for call arguments, replies and `ic.candid_decode`: decoding work of at most 20 of candid's cost
   units per byte of the message (at least 10,000, at most 12 million), 256 levels of nesting, 1,000 types and 64 KiB
   of type table. Every 2 MiB message of up to 5.7 units per byte passes; lists of one-field records or bare variants
-  pass up to about 0.6 MB. A message over a limit is refused: an argument traps; a reply arrives as the call's `Err`,
-  where one too deep used to trap the callback and one too large could run it to the instruction limit; and
-  `ic.candid_decode` raises `ValueError` where it trapped. See `docs/CANDID_DECODING_LIMITS.md`.
+  pass up to about 0.6 MB. A message over a limit is refused: an argument traps, a reply arrives as the call's `Err`,
+  and `ic.candid_decode` raises `ValueError`. See `docs/CANDID_DECODING_LIMITS.md`.
 - A record or variant that arrives without its declared type (in a reply, an extra argument, or a value of another
-  type) is found through an index of the canister's type definitions built once. Each such value used to cost a pass
-  over all of them: a thousand records in a 1 KB message cost 6 B instructions in a canister with 180 record types.
+  type) is found through an index of the canister's type definitions built once, instead of a pass over all of them
+  for each value.
 - A nat or int is built directly, or from its decimal digits, instead of by compiling `int('...')` for each one: a list
-  of 10,000 small nats takes 75 M instructions instead of 1.75 B. A nat or int longer than 2,048 bytes is refused
-  before candid decodes it, which takes time that grows with the square of its length (a single nat of 100 KB ran a
-  method to the instruction limit); 2,048 bytes hold more than the 4,300 digits Python makes an int from, so nothing
-  that worked is refused.
-- The nats and ints of a message that are longer than 64 bytes may take 64 KiB together; a message of 970 nats of
-  4,300 digits cost 33 B instructions, now refused, while 32 of them pass (1.1 B). Balances and indexes are far
+  of 10,000 small nats takes 75 M instructions instead of 1.75 B. A nat or int longer than 2,048 bytes is refused;
+  2,048 bytes hold more than the 4,300 digits Python makes an int from, so nothing that worked is refused.
+- The nats and ints of a message that are longer than 64 bytes may take 64 KiB together. Balances and indexes are far
   shorter and are not affected.
 - `canister_balance128`, `msg_cycles_available128`, `msg_cycles_refunded128` and `msg_cycles_accept128` return their
   full 128-bit value; they were cut to 64 bits, and `msg_cycles_accept128` took at most 2^64 - 1.
@@ -43,14 +39,12 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
   realm's 729 type definitions.
 - A file that cannot be restored from stable memory after an upgrade is reported in the canister log, with its name
   and the reason; it was skipped without a word.
-- When a method's result cannot be converted to its Candid type, the reject message names the result's type, never its
-  content. It printed the whole result, so fields the declared type leaves out and other users' entries in a list
-  went back to the caller.
+- When a method's result cannot be converted to its Candid type, the reject message names the result's type and the
+  declared type, not the result itself.
 - `os.urandom`, `secrets`, `uuid.uuid4` and `random.SystemRandom` take their bytes from a cryptographic generator
   seeded with all 32 bytes of `raw_rand`, and raise `RuntimeError` until it is seeded, a few rounds after init and
-  after every upgrade. Before, `os.urandom` returned zeros, and `secrets` and `uuid4` came from a Mersenne Twister
-  that started from seed 0 and was then seeded with 32 bits of `raw_rand`, so their values could be worked out.
-  `random` is seeded with 32 bytes drawn from that generator, `random.seed` uses the whole seed,
+  after every upgrade; before, they did not come from a cryptographic generator. `random` is seeded with 32 bytes
+  drawn from that generator, `random.seed` uses the whole seed,
   `random.Random()` seeds from `os.urandom`, a `raw_rand` that fails is asked
   again, and `secrets.token_urlsafe` gives URL-safe text (it gave `+` and `/`). `os.urandom` gives at most 64 MiB at
   a time (`ValueError` beyond, `MemoryError` when the bytes cannot be allocated), and the `secrets.token_*`
@@ -73,16 +67,16 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
   every name quoted: a record field, a variant case and a func's method name each stay one label or one text,
   whatever characters they hold, and a field named like a keyword (`type`) can be sent. A principal goes out only in
   its canonical text (text in capitals, which Candid also reads, is written in lowercase): other text, or more than 29
-  bytes, makes the call fail ("Failed to encode the call's arguments to Candid") instead of being written as given. A value of a type the text encoding does not know raises
-  `TypeError` there; it used to be written as `str()` of the value.
+  bytes, makes the call fail ("Failed to encode the call's arguments to Candid") instead of being written as given. A
+  value of a type the text encoding does not know raises `TypeError` there; it used to be written as `str()` of it.
 - The build stops with an error that names the method for a guard the canister would not run: a `guard=` that is not
   the plain name of a function (`guard=auth.only_owner`, `guard=require("admin")`), decorator arguments passed with
-  `**`, and any guard on `@init`, `@post_upgrade`, `@pre_upgrade`, `@heartbeat` or `@inspect_message`. Such a guard
-  was left out without a word, and the method or hook ran for every caller. `guard=None` still means no guard.
+  `**`, and any guard on `@init`, `@post_upgrade`, `@pre_upgrade`, `@heartbeat` or `@inspect_message`; such a guard
+  was not applied. `guard=None` still means no guard.
 - In a project of several canisters under one `src/`, a canister's methods and hooks (their kind, guard, arguments
-  and result) come from its own directory alone; the other canisters' files only resolve types. A method defined
-  inside an `if`, `try` or `with` block could take its metadata from another canister's method of the same name,
-  without its guard. One name defined twice in a canister with a different guard or kind stops the build, and so do
+  and result) come from its own directory alone; the other canisters' files only resolve types. Before, a method
+  defined inside an `if`, `try` or `with` block could get the metadata of another canister's method of the same
+  name. One name defined twice in a canister with a different guard or kind stops the build, and so do
   a lifecycle hook defined twice (the last one replaced the others) and a method or hook defined inside a class or
   another function (it was exported under its bare name, which the canister then looked up among its globals).
 - Releases are signed. A release carries `checksums.txt` with a detached signature by the release key, and the wheel
@@ -98,8 +92,8 @@ Notable changes to ic-basilisk. Releases before 0.15.2 are described on their Gi
 
 ### Fixed
 
-- The built-in `__browse__` (`__basilisk_features__ = ["browse"]`) answers controllers only, as since 0.16.0. On the
-  0.15 line it was a public query that returned every key and value of the canister's stable structures.
+- The built-in `__browse__` (`__basilisk_features__ = ["browse"]`) answers controllers only, as since 0.16.0; on the
+  0.15 line it answered every caller.
 - `basilisk.canisters.icrc` reads the `memo` of an index canister's transactions as bytes (`opt blob`), as the index
   sends it. It was declared `opt vec nat`, so every memo arrived as `None`.
 - A recursive value deeper than 8 levels arrives whole, in replies and in outgoing calls. From v0.8.45 to v0.17.0,
