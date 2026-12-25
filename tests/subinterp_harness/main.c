@@ -33,6 +33,21 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Bytes the process has allocated: through the sanitizer's allocator when
+ * the harness is built with -fsanitize=address, else glibc's counters. */
+#if defined(__SANITIZE_ADDRESS__)
+size_t __sanitizer_get_current_allocated_bytes(void); /* the ASan runtime */
+static size_t heap_in_use(void) {
+    return __sanitizer_get_current_allocated_bytes();
+}
+#else
+#include <malloc.h>
+static size_t heap_in_use(void) {
+    struct mallinfo2 mi = mallinfo2();
+    return mi.uordblks + mi.hblkhd;
+}
+#endif
+
 /* The REAL wasm inittab from cpython_config.c, renamed by host_rename.h so
  * it does not clash with the host archive's own _PyImport_Inittab. Stub
  * PyInit_* functions are static in cpython_config.c, so we reach them the
@@ -134,6 +149,13 @@ int main(void) {
 
     Py_Initialize();
 
+    /* The main interpreter's allocators, to compare at the end. */
+    PyMemAllocatorEx main_mem, main_obj;
+    PyObjectArenaAllocator main_arena;
+    PyMem_GetAllocator(PYMEM_DOMAIN_MEM, &main_mem);
+    PyMem_GetAllocator(PYMEM_DOMAIN_OBJ, &main_obj);
+    PyObject_GetArenaAllocator(&main_arena);
+
     /* --- Main interpreter: functional sanity of the converted stubs --- */
     CHECK(run(
         "import b5k_signal, b5k_operator, b5k_collections, b5k_sre\n"
@@ -189,10 +211,11 @@ int main(void) {
                 "assert isinstance(lock, b5k_thread.LockType)\n"
             ) == 0, "subinterpreter: _thread heap type via PyType_FromSpec");
 
+            /* Only the main interpreter may stat (see the files checks
+             * below); the module and its per-module type exist here. */
             CHECK(run(
                 "import b5k_posix\n"
-                "st = b5k_posix.stat('.')\n"
-                "assert isinstance(st, b5k_posix.stat_result)\n"
+                "assert isinstance(b5k_posix.stat_result, type)\n"
             ) == 0, "subinterpreter: posix with per-module stat_result");
 
             void *sub_stat_result = attr_identity("b5k_posix", "stat_result");
@@ -217,6 +240,77 @@ int main(void) {
             Py_EndInterpreter(sub_ts);
             PyThreadState_Swap(main_ts);
         }
+    }
+
+    /* The next two create interpreters directly, not through spawn. Once
+     * a sandbox has been spawned, the sandbox's audit hook treats every
+     * interpreter but the main one as a sandbox, and CPython cannot open
+     * such an interpreter's standard streams, so they run first. */
+    /* --- Repeated spawn/teardown: per-module state lifecycle smoke --- */
+    {
+        int cycles_ok = 1;
+        for (int i = 0; i < 100 && cycles_ok; i++) {
+            PyThreadState_Swap(NULL);
+            PyThreadState *sub_ts = NULL;
+            PyInterpreterConfig config = sandbox_config();
+            PyStatus status = Py_NewInterpreterFromConfig(&sub_ts, &config);
+            if (PyStatus_Exception(status)) {
+                cycles_ok = 0;
+                PyThreadState_Swap(main_ts);
+                break;
+            }
+            if (run("import b5k_thread, b5k_posix\n"
+                    "l = b5k_thread.allocate_lock()\n"
+                    "t = b5k_posix.stat_result\n") != 0) {
+                cycles_ok = 0;
+            }
+            Py_EndInterpreter(sub_ts);
+            PyThreadState_Swap(main_ts);
+        }
+        CHECK(cycles_ok, "100x spawn/import/teardown cycles");
+    }
+
+    /* Each function of _basilisk_sandbox refuses outside the main
+     * interpreter, even when it is reached as an object. */
+    {
+        static const char *const names[] = {
+            "spawn_subinterpreter", "close_subinterpreter",
+            "call_in_subinterpreter", "approve_hash", "revoke_hash",
+            "sha256", "wasm_memory_pages", NULL};
+        PyObject *fns[8] = {NULL};
+        PyObject *mod = PyImport_ImportModule("_basilisk_sandbox");
+        int ok = mod != NULL;
+        for (int i = 0; ok && names[i] != NULL; i++) {
+            fns[i] = PyObject_GetAttrString(mod, names[i]);
+            ok = fns[i] != NULL;
+        }
+        PyThreadState *sub_ts = NULL;
+        PyInterpreterConfig config = sandbox_config();
+        PyThreadState_Swap(NULL);
+        if (ok && !PyStatus_Exception(
+                      Py_NewInterpreterFromConfig(&sub_ts, &config))) {
+            for (int i = 0; names[i] != NULL; i++) {
+                PyObject *r = PyObject_CallNoArgs(fns[i]);
+                int refused = r == NULL &&
+                              PyErr_ExceptionMatches(PyExc_PermissionError);
+                if (!refused) {
+                    printf("  %s did not refuse\n", names[i]);
+                    ok = 0;
+                }
+                Py_XDECREF(r);
+                PyErr_Clear();
+            }
+            Py_EndInterpreter(sub_ts);
+        } else {
+            ok = 0;
+        }
+        PyThreadState_Swap(main_ts);
+        for (int i = 0; names[i] != NULL; i++) {
+            Py_XDECREF(fns[i]);
+        }
+        Py_XDECREF(mod);
+        CHECK(ok, "escape: every _basilisk_sandbox function refuses "
+                  "outside the main interpreter");
     }
 
     /* --- Sandbox primitive (_basilisk_sandbox) tests --- */
@@ -438,7 +532,7 @@ int main(void) {
         "    sb.call_in_subinterpreter(hd, 'nope')\n"
         "    raise AssertionError('unknown function did not raise')\n"
         "except RuntimeError as e:\n"
-        "    assert 'no callable' in str(e), e\n"
+        "    assert 'no function' in str(e), e\n"
         "# oversized int -> rejected at the boundary, text only\n"
         "try:\n"
         "    sb.call_in_subinterpreter(hd, 'bump', {'by': 2**100})\n"
@@ -447,6 +541,168 @@ int main(void) {
         "    assert '64 bits' in str(e), e\n"
         "sb.close_subinterpreter(hd)\n"
     ) == 0, "call_in_subinterpreter: marshalling, statefulness, errors");
+
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        /* Only the exact built-in types cross, in both directions: a
+         * subclass would run its own methods while it is encoded. */
+        "src = '''\n"
+        "class L(list): pass\n"
+        "class T(tuple): pass\n"
+        "class D(dict): pass\n"
+        "class S(str): pass\n"
+        "class I(int): pass\n"
+        "class F(float): pass\n"
+        "VALUES = {'L': L([1]), 'T': T((1,)), 'D': D(a=1), 'S': S('x'),\n"
+        "          'I': I(1), 'F': F(1.5)}\n"
+        "def get(name):\n"
+        "    return {'k': [VALUES[name]]}\n"
+        "def subclass_key():\n"
+        "    return {S('k'): 1}\n"
+        "def send(name):\n"
+        "    try:\n"
+        "        rpc('echo', v=[VALUES[name]])\n"
+        "    except TypeError as e:\n"
+        "        return str(e)\n"
+        "    return 'sent'\n"
+        "'''\n"
+        "def handler(context_id, action, kwargs):\n"
+        "    return None\n"
+        "h = sb.sha256(src)\n"
+        "sb.approve_hash(h)\n"
+        "hd = sb.spawn_subinterpreter(src, h, 'ctx', ('echo',), handler)\n"
+        "for name in ('L', 'T', 'D', 'S', 'I', 'F'):\n"
+        "    try:\n"
+        "        sb.call_in_subinterpreter(hd, 'get', {'name': name})\n"
+        "        raise AssertionError(name + ' crossed out of the sandbox')\n"
+        "    except RuntimeError as e:\n"
+        "        assert 'type ' + name + ' cannot cross' in str(e), e\n"
+        "    r = sb.call_in_subinterpreter(hd, 'send', {'name': name})\n"
+        "    assert 'type ' + name + ' cannot cross' in r, r\n"
+        "try:\n"
+        "    sb.call_in_subinterpreter(hd, 'subclass_key')\n"
+        "    raise AssertionError('a str subclass key crossed')\n"
+        "except RuntimeError as e:\n"
+        "    assert 'dict keys must be str' in str(e), e\n"
+        "class HostStr(str): pass\n"
+        "class HostDict(dict): pass\n"
+        "try:\n"
+        "    sb.call_in_subinterpreter(hd, 'get', {'name': HostStr('L')})\n"
+        "    raise AssertionError('a host str subclass crossed')\n"
+        "except TypeError as e:\n"
+        "    assert 'type HostStr cannot cross' in str(e), e\n"
+        "try:\n"
+        "    sb.call_in_subinterpreter(hd, 'get', HostDict(name='L'))\n"
+        "    raise AssertionError('a host dict subclass crossed')\n"
+        "except TypeError as e:\n"
+        "    assert 'must be a dict' in str(e), e\n"
+        "sb.close_subinterpreter(hd)\n"
+    ) == 0, "plain data: subclasses of the plain types are refused both ways");
+
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        "src = '''\n"
+        "def deep(n):\n"
+        "    v = []\n"
+        "    for _ in range(n):\n"
+        "        v = [v]\n"
+        "    return v\n"
+        "'''\n"
+        "h = sb.sha256(src)\n"
+        "sb.approve_hash(h)\n"
+        "hd = sb.spawn_subinterpreter(src, h)\n"
+        "assert sb.call_in_subinterpreter(hd, 'deep', {'n': 3}) == [[[[]]]]\n"
+        "try:\n"
+        "    sb.call_in_subinterpreter(hd, 'deep', {'n': 40})\n"
+        "    raise AssertionError('nesting past the limit crossed')\n"
+        "except RuntimeError as e:\n"
+        "    assert 'nesting depth' in str(e), e\n"
+        "sb.close_subinterpreter(hd)\n"
+    ) == 0, "plain data: nesting past the depth limit is refused");
+
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        /* A str with a lone surrogate is refused before it is encoded, so
+         * the codec error handler, which a sandbox can replace, never runs
+         * at the boundary. */
+        "src = '''\n"
+        "import _codecs\n"
+        "ran = []\n"
+        "def as_text(e):\n"
+        "    ran.append(1)\n"
+        "    return ('?', e.end)\n"
+        "def as_bytes(e):\n"
+        "    ran.append(1)\n"
+        "    return (b'\\\\xff', e.end)\n"
+        "def use(name):\n"
+        "    _codecs.register_error('strict', globals()[name])\n"
+        "def value():\n"
+        "    return [chr(0xD800)]\n"
+        "def key():\n"
+        "    return {chr(0xDFFF): 1}\n"
+        "def send():\n"
+        "    try:\n"
+        "        rpc('echo', v=chr(0xD800))\n"
+        "    except TypeError as e:\n"
+        "        return str(e)\n"
+        "    return 'sent'\n"
+        "def handler_ran():\n"
+        "    return len(ran)\n"
+        "'''\n"
+        "def handler(context_id, action, kwargs):\n"
+        "    return None\n"
+        "h = sb.sha256(src)\n"
+        "sb.approve_hash(h)\n"
+        "hd = sb.spawn_subinterpreter(src, h, 'ctx', ('echo',), handler)\n"
+        "for name in ('as_text', 'as_bytes'):\n"
+        "    sb.call_in_subinterpreter(hd, 'use', {'name': name})\n"
+        "    for fn in ('value', 'key'):\n"
+        "        try:\n"
+        "            sb.call_in_subinterpreter(hd, fn)\n"
+        "            raise AssertionError(fn + ' crossed with ' + name)\n"
+        "        except RuntimeError as e:\n"
+        "            assert 'not encodable as UTF-8' in str(e), e\n"
+        "    r = sb.call_in_subinterpreter(hd, 'send')\n"
+        "    assert 'not encodable as UTF-8' in r, r\n"
+        "assert sb.call_in_subinterpreter(hd, 'handler_ran') == 0\n"
+        "sb.close_subinterpreter(hd)\n"
+    ) == 0, "plain data: a lone surrogate is refused before any codec "
+            "handler runs");
+
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        /* Only plain Python functions are entry points. */
+        "src = '''\n"
+        "bound = [3, 1, 2].sort\n"
+        "builtin = len\n"
+        "class Klass:\n"
+        "    pass\n"
+        "class Callable:\n"
+        "    def __call__(self):\n"
+        "        return 1\n"
+        "instance = Callable()\n"
+        "def leaves():\n"
+        "    del globals()['leaves']\n"
+        "    return 'done'\n"
+        "'''\n"
+        "h = sb.sha256(src)\n"
+        "sb.approve_hash(h)\n"
+        "hd = sb.spawn_subinterpreter(src, h)\n"
+        "for name in ('bound', 'builtin', 'Klass', 'instance'):\n"
+        "    try:\n"
+        "        sb.call_in_subinterpreter(hd, name)\n"
+        "        raise AssertionError(name + ' was called as an entry point')\n"
+        "    except RuntimeError as e:\n"
+        "        assert 'no function named' in str(e), e\n"
+        /* A function that removes its own name still runs to the end. */
+        "assert sb.call_in_subinterpreter(hd, 'leaves') == 'done'\n"
+        "try:\n"
+        "    sb.call_in_subinterpreter(hd, 'leaves')\n"
+        "    raise AssertionError('a removed name was still called')\n"
+        "except RuntimeError as e:\n"
+        "    assert 'no function named' in str(e), e\n"
+        "sb.close_subinterpreter(hd)\n"
+    ) == 0, "entry point: only plain functions, held for the whole call");
 
     /* --- Phase 4: instruction metering --- */
     CHECK(run(
@@ -696,28 +952,480 @@ int main(void) {
         "sb.close_subinterpreter(sb.spawn_subinterpreter(src, h))\n"
     ) == 0, "escape: spawn primitive unreachable inside a sandbox");
 
-    /* --- Repeated spawn/teardown: per-module state lifecycle smoke --- */
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        /* _imp.create_builtin() makes a module without its exec slots, and
+         * the multi-interpreter check can be lifted from inside: the
+         * module refuses in its create slot. */
+        "src = ('import _imp\\n'\n"
+        "       '_imp._override_multi_interp_extensions_check(-1)\\n'\n"
+        "       'class Spec:\\n'\n"
+        "       '    name = \"_basilisk_sandbox\"\\n'\n"
+        "       'try:\\n'\n"
+        "       '    _imp.create_builtin(Spec())\\n'\n"
+        "       '    created = True\\n'\n"
+        "       'except ImportError as e:\\n'\n"
+        "       '    created = False\\n'\n"
+        "       '    assert \"main interpreter\" in str(e), e\\n'\n"
+        "       'assert not created, \"_basilisk_sandbox created\"\\n')\n"
+        "h = sb.sha256(src)\n"
+        "sb.approve_hash(h)\n"
+        "sb.close_subinterpreter(sb.spawn_subinterpreter(src, h))\n"
+    ) == 0, "escape: _imp.create_builtin cannot create _basilisk_sandbox");
+
+    /* --- No files: nothing in a sandbox reaches a file or descriptor --- */
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        "src = '''\n"
+        "import b5k_posix\n"
+        "attempts = {\n"
+        "    'stat': lambda: b5k_posix.stat('.'),\n"
+        "    'lstat': lambda: b5k_posix.lstat('.'),\n"
+        "    'getcwd': lambda: b5k_posix.getcwd(),\n"
+        "    'listdir': lambda: b5k_posix.listdir('.'),\n"
+        "    'mkdir': lambda: b5k_posix.mkdir('b5k-no-such-dir'),\n"
+        "    'unlink': lambda: b5k_posix.unlink('b5k-no-such-file'),\n"
+        "    'rmdir': lambda: b5k_posix.rmdir('b5k-no-such-dir'),\n"
+        "    'rename': lambda: b5k_posix.rename('b5k-a', 'b5k-b'),\n"
+        "}\n"
+        "for name, attempt in attempts.items():\n"
+        "    try:\n"
+        "        attempt()\n"
+        "        raise AssertionError('posix.' + name + ' ran')\n"
+        "    except PermissionError as e:\n"
+        "        assert 'posix.' + name + ' is not available' in str(e), e\n"
+        "assert b5k_posix.fspath('x') == 'x'\n"
+        "'''\n"
+        "h = sb.sha256(src)\n"
+        "sb.approve_hash(h)\n"
+        "sb.close_subinterpreter(sb.spawn_subinterpreter(src, h))\n"
+    ) == 0, "files: posix's filesystem functions refuse in a sandbox");
+
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        "src = '''\n"
+        "import _io, io, sys\n"
+        "attempts = [\n"
+        "    lambda: open('/dev/null'),\n"
+        "    lambda: open('b5k-new-file', 'w'),\n"
+        "    lambda: _io.FileIO(0),\n"
+        "    lambda: _io.open(1, 'wb', closefd=False),\n"
+        "    lambda: io.open_code('/dev/null'),\n"
+        "]\n"
+        "for attempt in attempts:\n"
+        "    try:\n"
+        "        attempt()\n"
+        "        raise AssertionError('a file was opened')\n"
+        "    except PermissionError as e:\n"
+        "        assert 'open is not available' in str(e), e\n"
+        "for name in ('stdin', 'stdout', 'stderr',\n"
+        "             '__stdin__', '__stdout__', '__stderr__'):\n"
+        "    assert getattr(sys, name) is None, name\n"
+        "print('goes nowhere')\n"
+        "assert io.StringIO('in memory').read() == 'in memory'\n"
+        "'''\n"
+        /* A spawn that fails leaves no window open behind it. */
+        "bad = 'raise ValueError(1)'\n"
+        "sb.approve_hash(sb.sha256(bad))\n"
+        "try:\n"
+        "    sb.spawn_subinterpreter(bad, sb.sha256(bad))\n"
+        "except RuntimeError:\n"
+        "    pass\n"
+        "h = sb.sha256(src)\n"
+        "sb.approve_hash(h)\n"
+        "sb.close_subinterpreter(sb.spawn_subinterpreter(src, h))\n"
+    ) == 0, "files: open, _io and io.open_code refuse (also after a failed "
+            "spawn); no standard streams");
+
+    CHECK(run(
+        "import os, b5k_posix\n"
+        "with open(os.devnull) as f:\n"
+        "    f.read()\n"
+        "assert isinstance(b5k_posix.listdir('.'), list)\n"
+        "assert b5k_posix.stat('.').st_mode > 0\n"
+    ) == 0, "files: the main interpreter still opens and lists files");
+
+    /* --- Audit hook: outside the main interpreter, only allowed events --- */
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        "src = '''\n"
+        "import sys, gc, marshal, _imp\n"
+        "def f():\n"
+        "    return 1\n"
+        "def g():\n"
+        "    return 2\n"
+        "def set_code():\n"
+        "    f.__code__ = g.__code__\n"
+        "def use_tool():\n"
+        "    sys.monitoring.use_tool_id(3, 'b5k')\n"
+        "    sys.monitoring.register_callback(\n"
+        "        3, sys.monitoring.events.PY_START, g)\n"
+        "attempts = {\n"
+        "    'code.__new__': lambda: f.__code__.replace(co_name='h'),\n"
+        "    'object.__setattr__': set_code,\n"
+        "    'function.__new__': lambda: type(f)(g.__code__, {}),\n"
+        "    'marshal.loads': lambda: marshal.loads(b'N'),\n"
+        "    'marshal.dumps': lambda: marshal.dumps(1),\n"
+        "    'sys._current_frames': sys._current_frames,\n"
+        "    'sys._current_exceptions': sys._current_exceptions,\n"
+        "    'sys.settrace': lambda: sys.settrace(g),\n"
+        "    'sys.setprofile': lambda: sys.setprofile(g),\n"
+        "    'sys.monitoring.register_callback': use_tool,\n"
+        "    'gc.get_objects': gc.get_objects,\n"
+        "    'gc.get_referrers': lambda: gc.get_referrers(f),\n"
+        "    'gc.get_referents': lambda: gc.get_referents(f),\n"
+        "    'builtins.breakpoint': breakpoint,\n"
+        "    'b5k.any.event': lambda: sys.audit('b5k.any.event'),\n"
+        "}\n"
+        "for event, attempt in attempts.items():\n"
+        "    try:\n"
+        "        attempt()\n"
+        "        raise AssertionError(event + ' was allowed')\n"
+        "    except PermissionError as e:\n"
+        "        assert event + ' is not available' in str(e), (event, e)\n"
+        /* An allowed name with arguments not of CPython's shape. */
+        "for event, args in (('marshal.loads', (1,)),\n"
+        "                    ('object.__setattr__', ())):\n"
+        "    try:\n"
+        "        sys.audit(event, *args)\n"
+        "        raise AssertionError(event + ' with odd arguments allowed')\n"
+        "    except PermissionError:\n"
+        "        pass\n"
+        /* sys.addaudithook swallows a hook's refusal: no hook is added. */
+        "seen = []\n"
+        "sys.addaudithook(lambda event, args: seen.append(event))\n"
+        "id(seen)\n"
+        "assert seen == [], seen\n"
+        /* Unmarshalling other bytes as a frozen module fails too. */
+        "try:\n"
+        "    _imp.get_frozen_object('zipimport', b'N')\n"
+        "    raise AssertionError('frozen object made from other bytes')\n"
+        "except ImportError:\n"
+        "    pass\n"
+        "for name in ('_debugmallocstats', 'getallocatedblocks',\n"
+        "             'activate_stack_trampoline'):\n"
+        "    assert not hasattr(sys, name), name\n"
+        "assert f() == 1\n"
+        "'''\n"
+        "h = sb.sha256(src)\n"
+        "sb.approve_hash(h)\n"
+        "sb.close_subinterpreter(sb.spawn_subinterpreter(src, h))\n"
+    ) == 0, "audit hook: a sandbox is refused every event not allowed");
+
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        /* What a realm's loader and legislation library do keeps working:
+         * modules built from text, a finder on sys.meta_path, frozen
+         * imports, reading code objects and frames. */
+        "src = '''\n"
+        "import sys\n"
+        "sdk = type(sys)('b5k_sdk')\n"
+        "exec(compile('def hook(fn):\\\\n    return fn\\\\n', 'b5k_sdk.py',\n"
+        "             'exec'), sdk.__dict__)\n"
+        "sys.modules['b5k_sdk'] = sdk\n"
+        "SOURCES = {'b5k_lib': 'VALUE = 41\\\\n'}\n"
+        "class Finder:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name not in SOURCES:\n"
+        "            return None\n"
+        "        spec = type(sys.modules['_frozen_importlib'].ModuleSpec(\n"
+        "            '', None))\n"
+        "        return spec(name, self)\n"
+        "    def create_module(self, spec):\n"
+        "        return None\n"
+        "    def exec_module(self, module):\n"
+        "        exec(compile(SOURCES[module.__name__], module.__name__,\n"
+        "                     'exec'), module.__dict__)\n"
+        "sys.meta_path.insert(0, Finder())\n"
+        "import b5k_lib\n"
+        "from b5k_sdk import hook\n"
+        "assert b5k_lib.VALUE == 41\n"
+        "assert 'x'.encode('cp1252') == b'x'\n"
+        "class Meta(type):\n"
+        "    pass\n"
+        "class Sealed(metaclass=Meta):\n"
+        "    __slots__ = ('a',)\n"
+        "Sealed.__qualname__ = 'Sealed'\n"
+        "@hook\n"
+        "def entry(args):\n"
+        "    return args\n"
+        "assert entry.__code__.co_firstlineno > 0\n"
+        "try:\n"
+        "    raise ValueError('x')\n"
+        "except ValueError as e:\n"
+        "    assert e.__traceback__.tb_frame.f_code.co_filename\n"
+        "assert sys._getframe().f_code.co_name == '<module>'\n"
+        "assert id(entry) == id(entry)\n"
+        "'''\n"
+        "h = sb.sha256(src)\n"
+        "sb.approve_hash(h)\n"
+        "sb.close_subinterpreter(sb.spawn_subinterpreter(src, h))\n"
+    ) == 0, "audit hook: a realm's loader and library patterns still work");
+
+    CHECK(run(
+        "import gc, marshal, sys\n"
+        /* The main interpreter is not affected, with sandboxes spawned. */
+        "def f():\n"
+        "    return 1\n"
+        "code = f.__code__.replace(co_name='g')\n"
+        "assert marshal.loads(marshal.dumps(code)).co_name == 'g'\n"
+        "assert isinstance(sys._current_frames(), dict)\n"
+        "assert isinstance(gc.get_objects(), list)\n"
+        "sys.settrace(None)\n"
+        "sys.audit('b5k.any.event')\n"
+    ) == 0, "audit hook: the main interpreter keeps every event");
+
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        /* Reloading sys or builtins (possible once the multi-interpreter
+         * check is lifted) brings back nothing spawn removed and resets
+         * nothing it set. */
+        "src = '''\n"
+        "import _imp\n"
+        "class Spec:\n"
+        "    def __init__(self, name):\n"
+        "        self.name = name\n"
+        "_imp._override_multi_interp_extensions_check(-1)\n"
+        "for name in ('sys', 'builtins'):\n"
+        "    _imp.create_builtin(Spec(name))\n"
+        "import sys\n"
+        "for name in ('_debugmallocstats', 'getallocatedblocks',\n"
+        "             'activate_stack_trampoline'):\n"
+        "    assert not hasattr(sys, name), name + ' is back'\n"
+        "assert sys.path == [], sys.path\n"
+        "assert sys.stdout is None and sys.__stderr__ is None\n"
+        "assert callable(rpc)\n"
+        "try:\n"
+        "    open('/dev/null')\n"
+        "    raise AssertionError('a file was opened')\n"
+        "except PermissionError:\n"
+        "    pass\n"
+        "'''\n"
+        "h = sb.sha256(src)\n"
+        "sb.approve_hash(h)\n"
+        "sb.close_subinterpreter(sb.spawn_subinterpreter(src, h))\n"
+    ) == 0, "audit hook: a reload of sys or builtins undoes nothing spawn did");
+
+    /* --- Teardown: metered, no host calls, memory returned --- */
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        "calls = []\n"
+        "def handler(context_id, action, kwargs):\n"
+        "    calls.append(kwargs.get('where'))\n"
+        "    return None\n"
+        "src = '''\n"
+        "import atexit\n"
+        "class Late:\n"
+        "    def __del__(self):\n"
+        "        rpc('note', where='__del__')\n"
+        "keep = Late()\n"
+        "atexit.register(lambda: rpc('note', where='atexit'))\n"
+        "'''\n"
+        "h = sb.sha256(src)\n"
+        "sb.approve_hash(h)\n"
+        "sb.close_subinterpreter(\n"
+        "    sb.spawn_subinterpreter(src, h, 'ctx', ('note',), handler))\n"
+        "assert calls == [], calls\n"
+    ) == 0, "teardown: finalizers and atexit callbacks cannot call the host");
+
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        /* Each would run forever unmetered; the teardown budget ends them,
+         * whatever the spawn's own budget (0 included). */
+        "src = '''\n"
+        "import atexit\n"
+        "def spin():\n"
+        "    while True:\n"
+        "        pass\n"
+        "class Late:\n"
+        "    def __del__(self):\n"
+        "        spin()\n"
+        "keep = Late()\n"
+        "atexit.register(spin)\n"
+        "'''\n"
+        "h = sb.sha256(src)\n"
+        "sb.approve_hash(h)\n"
+        "for budget in (50000, 0):\n"
+        "    sb.close_subinterpreter(\n"
+        "        sb.spawn_subinterpreter(src, h, '', (), None, budget))\n"
+    ) == 0, "teardown: the meter stays on until the interpreter is gone");
+
     {
-        int cycles_ok = 1;
-        for (int i = 0; i < 100 && cycles_ok; i++) {
-            PyThreadState_Swap(NULL);
-            PyThreadState *sub_ts = NULL;
-            PyInterpreterConfig config = sandbox_config();
-            PyStatus status = Py_NewInterpreterFromConfig(&sub_ts, &config);
-            if (PyStatus_Exception(status)) {
-                cycles_ok = 0;
-                PyThreadState_Swap(main_ts);
-                break;
-            }
-            if (run("import b5k_thread, b5k_posix\n"
-                    "l = b5k_thread.allocate_lock()\n"
-                    "s = b5k_posix.stat('.')\n") != 0) {
-                cycles_ok = 0;
-            }
-            Py_EndInterpreter(sub_ts);
-            PyThreadState_Swap(main_ts);
+        size_t before = heap_in_use();
+        int ok = run(
+            "import _basilisk_sandbox as sb\n"
+            /* A cycle the collector alone frees, then frozen. */
+            "src = '''\n"
+            "import gc\n"
+            "blob = [bytearray(32 * 1024 * 1024)]\n"
+            "blob.append(blob)\n"
+            "del blob\n"
+            "gc.freeze()\n"
+            "'''\n"
+            "h = sb.sha256(src)\n"
+            "sb.approve_hash(h)\n"
+            "sb.close_subinterpreter(sb.spawn_subinterpreter(src, h))\n"
+        ) == 0;
+        size_t after = heap_in_use();
+        if (ok && after > before + 8 * 1024 * 1024) {
+            printf("  %zu bytes still allocated after close\n",
+                   after - before);
+            ok = 0;
         }
-        CHECK(cycles_ok, "100x spawn/import/teardown cycles");
+        CHECK(ok, "teardown: frozen objects are freed with the sandbox");
+    }
+
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        /* The exception's own __str__ spends the budget while the error
+         * text is taken: the call is still reported as spent. */
+        "src = '''\n"
+        "class Loud(Exception):\n"
+        "    def __str__(self):\n"
+        "        while True:\n"
+        "            pass\n"
+        "def spend():\n"
+        "    raise Loud()\n"
+        "'''\n"
+        "h = sb.sha256(src)\n"
+        "sb.approve_hash(h)\n"
+        "hd = sb.spawn_subinterpreter(src, h, '', (), None, 50000)\n"
+        "try:\n"
+        "    sb.call_in_subinterpreter(hd, 'spend')\n"
+        "    raise AssertionError('the spent call returned')\n"
+        "except RuntimeError as e:\n"
+        "    assert 'instruction budget (50000) exhausted' in str(e), e\n"
+        "sb.close_subinterpreter(hd)\n"
+    ) == 0, "metering: a spent sandbox is reported as spent, whatever "
+            "its exception says");
+
+    /* --- Memory cap: what a sandbox's code holds at once --- */
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        "MiB = 1024 * 1024\n"
+        "src = '''\n"
+        "kept = None\n"
+        "def try_hold(n):\n"
+        "    global kept\n"
+        "    try:\n"
+        "        kept = bytearray(n * 1024 * 1024)\n"
+        "    except MemoryError:\n"
+        "        return 'refused'\n"
+        "    return 'held'\n"
+        "def drop():\n"
+        "    global kept\n"
+        "    kept = None\n"
+        "'''\n"
+        "h = sb.sha256(src)\n"
+        "sb.approve_hash(h)\n"
+        "hd = sb.spawn_subinterpreter(src, h, '', (), None, 10**7, 8 * MiB)\n"
+        "assert sb.call_in_subinterpreter(hd, 'try_hold', {'n': 6}) == 'held'\n"
+        /* 6 MiB held, and 6 more asked for before the old block goes. */
+        "assert sb.call_in_subinterpreter(hd, 'try_hold', {'n': 6}) == 'refused'\n"
+        "sb.call_in_subinterpreter(hd, 'drop')\n"
+        "assert sb.call_in_subinterpreter(hd, 'try_hold', {'n': 6}) == 'held'\n"
+        "sb.close_subinterpreter(hd)\n"
+        /* memory_limit=0 lifts the cap; the main interpreter has none. */
+        "hd = sb.spawn_subinterpreter(src, h, '', (), None, 10**7, 0)\n"
+        "assert sb.call_in_subinterpreter(hd, 'try_hold', {'n': 32}) == 'held'\n"
+        "sb.close_subinterpreter(hd)\n"
+        "big = bytearray(64 * MiB)\n"
+        "del big\n"
+    ) == 0, "memory cap: a sandbox holds at most its cap; what it frees no "
+            "longer counts");
+
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        "MiB = 1024 * 1024\n"
+        /* Failed spawns leave no handle behind and carry no count. */
+        "big = 'blob = bytearray(16 * 1024 * 1024)\\n'\n"
+        "sb.approve_hash(sb.sha256(big))\n"
+        "for _ in range(10):\n"
+        "    try:\n"
+        "        sb.spawn_subinterpreter(big, sb.sha256(big), '', (), None,\n"
+        "                                10**7, 8 * MiB)\n"
+        "        raise AssertionError('16 MiB held under an 8 MiB cap')\n"
+        "    except RuntimeError as e:\n"
+        "        assert 'MemoryError' in str(e), e\n"
+        /* A finalizer that asks for more at teardown gets MemoryError,
+         * and the teardown still completes. */
+        "late = '''\n"
+        "class Late:\n"
+        "    def __del__(self):\n"
+        "        global again\n"
+        "        again = bytearray(64 * 1024 * 1024)\n"
+        "keep = Late()\n"
+        "held = bytearray(6 * 1024 * 1024)\n"
+        "'''\n"
+        "sb.approve_hash(sb.sha256(late))\n"
+        "for _ in range(10):\n"
+        "    sb.close_subinterpreter(sb.spawn_subinterpreter(\n"
+        "        late, sb.sha256(late), '', (), None, 10**7, 8 * MiB))\n"
+        "ok = 'blob = bytearray(6 * 1024 * 1024)\\n'\n"
+        "sb.approve_hash(sb.sha256(ok))\n"
+        "handles = [sb.spawn_subinterpreter(ok, sb.sha256(ok), '', (), None,\n"
+        "                                   10**7, 8 * MiB) for _ in range(8)]\n"
+        "for hd in handles:\n"
+        "    sb.close_subinterpreter(hd)\n"
+    ) == 0, "memory cap: failed spawns and capped teardowns leave every "
+            "handle clean");
+
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        "MiB = 1024 * 1024\n"
+        /* Frames take their memory from the arena allocator, a third one
+         * next to MEM and OBJ: deep calls of a function with many locals
+         * are charged too, whether Python, C or a generator calls them. */
+        "unused = ''.join('        v%d = 0\\n' % i for i in range(2000))\n"
+        "src = ('import sys\\n'\n"
+        "       'sys.setrecursionlimit(10000)\\n'\n"
+        "       'def deep(n):\\n'\n"
+        "       '    if n < 0:\\n' + unused +\n"
+        "       '    return deep(n - 1) if n else 0\\n'\n"
+        "       'def gen(n):\\n'\n"
+        "       '    if n < 0:\\n' + unused +\n"
+        "       '    if n:\\n'\n"
+        "       '        yield from gen(n - 1)\\n'\n"
+        "       '    yield 0\\n'\n"
+        "       'def run(how):\\n'\n"
+        "       '    if how == \"python\":\\n'\n"
+        "       '        deep(9000)\\n'\n"
+        "       '    elif how == \"from C\":\\n'\n"
+        "       '        sorted([1, 2], key=lambda x: deep(9000))\\n'\n"
+        "       '    else:\\n'\n"
+        "       '        list(gen(9000))\\n'\n"
+        "       'def hold(n):\\n'\n"
+        "       '    return len(bytearray(n * 1024 * 1024))\\n')\n"
+        "h = sb.sha256(src)\n"
+        "sb.approve_hash(h)\n"
+        "hd = sb.spawn_subinterpreter(src, h, '', (), None, 10**8, 24 * MiB)\n"
+        "for how in ('python', 'from C', 'generator'):\n"
+        "    try:\n"
+        "        sb.call_in_subinterpreter(hd, 'run', {'how': how})\n"
+        "        raise AssertionError(how + ': 9000 frames ran under 24 MiB')\n"
+        /* CPython can lose the MemoryError itself while it unwinds deep
+         * frames; the text still names the cap. */
+        "    except RuntimeError as e:\n"
+        "        assert 'memory cap of %d bytes reached' % (24 * MiB) in str(e), e\n"
+        /* The frames' memory came back: most of the cap is free again. */
+        "    assert sb.call_in_subinterpreter(hd, 'hold', {'n': 16}) == 16 * MiB\n"
+        "sb.close_subinterpreter(hd)\n"
+    ) == 0, "memory cap: call frames are charged, and released");
+
+
+    /* After every sandbox above, the main interpreter allocates exactly
+     * as before: the memory cap's wrappers are in place only while a
+     * sandbox runs. */
+    {
+        PyMemAllocatorEx mem, obj;
+        PyObjectArenaAllocator arena;
+        PyMem_GetAllocator(PYMEM_DOMAIN_MEM, &mem);
+        PyMem_GetAllocator(PYMEM_DOMAIN_OBJ, &obj);
+        PyObject_GetArenaAllocator(&arena);
+        CHECK(memcmp(&mem, &main_mem, sizeof(mem)) == 0 &&
+              memcmp(&obj, &main_obj, sizeof(obj)) == 0 &&
+              memcmp(&arena, &main_arena, sizeof(arena)) == 0,
+              "memory cap: the main interpreter keeps its own allocators");
     }
 
     Py_Finalize();

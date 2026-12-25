@@ -1,0 +1,17 @@
+# Needs the Cedar template: build with BASILISK_TEMPLATE_WASM pointing at
+# cpython_canister_template_cedar.wasm (tests/integration/test_cedar_json.py
+# sets it from BASILISK_CEDAR_TEMPLATE_WASM).
+canisters:
+  - name: cedar_json
+    build:
+      steps:
+        - type: script
+          commands:
+            - CANISTER_CANDID_PATH=.basilisk/cedar_json/cedar_json.did python3 -m basilisk cedar_json src/main.py
+            - cp .basilisk/cedar_json/cedar_json.wasm "$ICP_WASM_OUTPUT_PATH"
+
+networks:
+  - name: local
+    mode: managed
+    gateway:
+      port: 8011

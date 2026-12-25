@@ -70,7 +70,7 @@ Basilisk compiles Python code into WebAssembly canisters that run on the Interne
 
 ## Known Limitations
 
-1. **No Python sandbox within the canister.** Python code running inside the canister has full access to all IC APIs, stable memory, and the in-memory filesystem. Access control is enforced at the canister method boundary, not within Python execution.
+1. **The subinterpreter sandbox is a fence, not a proof.** Ordinary canister Python has full access to all IC APIs, stable memory and the in-memory filesystem; access control is enforced at the canister method boundary. Third-party code can run instead in the `_basilisk_sandbox` subinterpreter sandbox ([docs/SUBINTERPRETER_AUDIT.md](docs/SUBINTERPRETER_AUDIT.md)): it reaches the host only through the `rpc()` actions the host allows, with plain data, no files, an allow list of audit events, a bytecode budget and a memory cap. It shares the canister's linear memory with the host interpreter, so a memory-safety bug in CPython 3.13.0 itself could cross it. And one C-level call (for example `sum(range(10**13))`) can use up the instruction limit of one message: the message traps and its changes roll back, which the host cannot catch.
 
 2. **SSH server has no authentication in dev mode.** The `basilisk sshd` command accepts any connection by default. Only use it on `localhost` or trusted networks.
 

@@ -146,6 +146,38 @@ def test_metering(canister):
     assert "PASS main interpreter unmetered" in raw
 
 
+def test_sandbox_hardening(canister):
+    """What the sandbox refuses at its edges: only exact plain types cross
+    the boundary; only plain functions are entry points; the sandbox
+    module exists in the main interpreter only; no files; only allowed
+    audit events; a metered teardown that cannot call the host; a memory
+    cap."""
+    raw = call_canister(
+        canister, "test_sandbox_hardening", example_dir=EXAMPLE_DIR
+    )
+    _assert_all_pass(raw, "sandbox hardening")
+    for needle in (
+        "PASS a list subclass does not cross the boundary",
+        "PASS a lone surrogate does not cross the boundary",
+        "PASS a bound method is not an entry point",
+        "PASS _imp.create_builtin cannot create the sandbox module",
+        "PASS open() refused in a sandbox",
+        "PASS posix.listdir refused in a sandbox",
+        "PASS posix.unlink refused in a sandbox",
+        "PASS no standard streams in a sandbox",
+        "PASS sys._current_frames refused in a sandbox",
+        "PASS code.replace refused in a sandbox",
+        "PASS marshal.loads refused in a sandbox",
+        "PASS frozen imports and exec(compile()) work in a sandbox",
+        "PASS teardown is metered and cannot call the host",
+        "PASS a spent sandbox is reported as spent",
+        "PASS a sandbox holds no more than its memory cap",
+        "PASS call frames count against the memory cap",
+        "PASS a NaN fails a field's limits",
+    ):
+        assert needle in raw, f"missing/failed: {raw}"
+
+
 def test_memory_soak(canister):
     """Linear-memory high-water mark across spawn/close cycles.
 

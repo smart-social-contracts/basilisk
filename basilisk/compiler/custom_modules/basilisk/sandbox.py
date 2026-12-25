@@ -30,30 +30,34 @@ Security model / trust boundary (read this first)
 --------------------------------------------------
 
 The isolation guarantee is **capability + absence-by-construction**, NOT an
-import denylist. Two points an external reviewer usually asks about:
+import denylist:
 
 1. **The "approved set" of importable modules is exactly CPython's
    frozen/builtin modules** — the ones baked into the interpreter image.
    Anything that needs ``sys.path`` (arbitrary on-disk code) cannot import,
-   because the sandbox runs with ``sys.path == []``; and single-phase C
-   extensions — including the entire privileged host surface
-   (``_basilisk_ic``) and the spawn primitive (``_basilisk_sandbox``) — are
-   refused *fail-closed* by CPython itself under
-   ``check_multi_interp_extensions=1``. There is no denylist to keep in
-   sync.
+   because the sandbox runs with ``sys.path == []``. The privileged host
+   surface (``_basilisk_ic``) is not in the image's module table at all: the
+   host creates it in the main interpreter only, so no sandbox can create
+   it. The spawn primitive (``_basilisk_sandbox``) refuses to exist outside
+   the main interpreter.
 
-2. **``import os`` SUCCEEDS inside a sandbox, and that is fine.** ``os`` is
-   part of CPython's default *frozen* module set, so it is importable in any
-   subinterpreter regardless of ``sys.path`` — it is in the approved set by
-   virtue of being frozen, not because anything explicitly allowed it. The
-   safety does not come from blocking the ``os`` import; it comes from the
-   dangerous *native* surface being **absent by construction**: this build's
-   ``posix`` is a Basilisk stub, and modules like ``_socket`` / ``_subprocess``
-   / ``ctypes`` backends are not compiled in at all. So ``os`` exposes no real
-   filesystem, no subprocess spawning, and no sockets — there is nothing
-   underneath it to reach. The trust model is: *approved set = frozen/builtin
-   modules; the dangerous native surface is simply not present, rather than
-   denylisted.*
+2. **``import os`` succeeds inside a sandbox; the filesystem does not.**
+   ``os`` is frozen, so it imports in any subinterpreter. This build's
+   ``posix`` is a Basilisk stub whose filesystem functions refuse outside
+   the main interpreter, ``open()`` and ``_io`` are refused by the sandbox's
+   audit hook, and the standard streams are gone. Sockets, subprocesses and
+   ``ctypes`` are not compiled in at all.
+
+3. **An audit hook** lets through only the events that the import system,
+   the compiler and plain Python raise; it refuses, among others, hand-made
+   code objects and the functions that reach other interpreters.
+
+4. **Cost:** a deterministic bytecode budget and a memory cap per sandbox.
+   One call into a C builtin counts as a few instructions however long it
+   runs; the canister's per-message instruction limit is the last bound.
+
+A subinterpreter shares the canister's memory with the host interpreter: it
+is a strong fence, not a proof against every bug in CPython.
 
 The reflection/escape tests (host harness ``tests/subinterp_harness`` and the
 on-wasm ``test_reflection_escape`` fixture endpoint) exercise this boundary
@@ -70,6 +74,10 @@ _ACCESS_RANK = {"read": 1, "read_write": 2}
 #: Default per-spawn instruction budget (bytecode instructions, counted
 #: deterministically in the interpreter's dispatch loop — never wall-clock).
 DEFAULT_BUDGET = 10_000_000
+
+#: Default cap on the bytes a sandbox's code holds at once; past it an
+#: allocation fails with MemoryError inside the sandbox.
+DEFAULT_MEMORY_LIMIT = 64 * 1024 * 1024
 
 
 class BudgetExceeded(Exception):
@@ -145,15 +153,18 @@ def build_capability(manifest, caller_permissions, context_id=""):
 
 
 def _reraise_budget(exc):
-    """Map the text-only crossing of the sandbox's BudgetExceeded onto the
-    host-side class; re-raise anything else unchanged."""
-    if "BudgetExceeded" in str(exc):
-        raise BudgetExceeded(str(exc)) from None
+    """Map the text-only crossing of a spent budget onto the host-side
+    class; re-raise anything else unchanged. A spent sandbox always reports
+    "instruction budget (N) exhausted", also when the meter ended it after
+    the grace period, with RuntimeError rather than BudgetExceeded."""
+    text = str(exc)
+    if "instruction budget (" in text and ") exhausted" in text:
+        raise BudgetExceeded(text) from None
     raise exc
 
 
 def spawn_sandboxed(source_code, content_hash, capability, rpc_handler,
-                    budget=DEFAULT_BUDGET):
+                    budget=DEFAULT_BUDGET, memory_limit=DEFAULT_MEMORY_LIMIT):
     """Spawn a subinterpreter running ``source_code`` under ``capability``.
 
     ``rpc_handler(context_id, action, kwargs) -> plain data`` runs in the
@@ -168,6 +179,10 @@ def spawn_sandboxed(source_code, content_hash, capability, rpc_handler,
     it raises :class:`BudgetExceeded`. ``budget=0`` disables metering —
     a host-side decision only, never negotiable from inside the sandbox.
 
+    ``memory_limit`` caps the bytes the sandboxed code holds at once (an
+    allocation past it fails with MemoryError inside the sandbox);
+    ``memory_limit=0`` lifts the cap, again a host-side decision only.
+
     Returns the raw handle; close with
     ``_basilisk_sandbox.close_subinterpreter(handle)``.
     """
@@ -181,6 +196,7 @@ def spawn_sandboxed(source_code, content_hash, capability, rpc_handler,
             tuple(capability.get("allowed_actions", [])),
             rpc_handler,
             budget,
+            memory_limit,
         )
     except RuntimeError as exc:
         _reraise_budget(exc)
@@ -348,6 +364,15 @@ def _pass1_schema(writes, schemas):
                 )
 
 
+_INFINITY = float("inf")
+
+
+def _is_finite(value):
+    """False for a float NaN or infinity: NaN compares False with any bound,
+    and an infinity passes a bound on its other side."""
+    return type(value) is not float or -_INFINITY < value < _INFINITY
+
+
 def _pass2_authorization(writes, capability, schemas, rules):
     """Pass 2 — write-scope, declared constraints, and write-time rules,
     over EVERY write."""
@@ -375,6 +400,11 @@ def _pass2_authorization(writes, capability, schemas, rules):
                     f"value (enum)"
                 )
             lo, hi = spec.get("min"), spec.get("max")
+            if (lo is not None or hi is not None) and not _is_finite(value):
+                raise ResultRejected(
+                    f"field '{name}' for class '{cls}' is not a finite "
+                    f"number (it has declared limits)"
+                )
             if lo is not None and value < lo:
                 raise ResultRejected(
                     f"field '{name}' for class '{cls}' is below the "
@@ -402,7 +432,16 @@ def _run_rules(writes, rules):
     value; a falsy return or any raised exception rejects the whole result.
     Rule exceptions are converted to :class:`ResultRejected` with the rule's
     name only (never the exception's message, which could carry a value).
+
+    The rules are read once, up front, so a one-shot iterable (a generator,
+    ``map``, ``filter``) applies to every write, not to the first only.
     """
+    if rules is None:
+        return
+    if isinstance(rules, dict):
+        rules = {cls: list(class_rules) for cls, class_rules in rules.items()}
+    else:
+        rules = list(rules)
     if not rules:
         return
 

@@ -78,7 +78,8 @@ int _PyPerfTrampoline_Fini(void) { return 0; }
 void _PyPerfTrampoline_FreeArenas(void) {}
 
 /* Enhanced posix stub — posixmodule.o removed to save ~457K.
- * Provides real filesystem access via ic-wasi-polyfill's virtual filesystem.
+ * Provides real filesystem access via ic-wasi-polyfill's virtual filesystem,
+ * in the main interpreter only.
  *
  * ic-wasi-polyfill (already a dependency) intercepts all WASI syscalls and
  * provides a virtual in-memory filesystem. This stub forwards key posix
@@ -157,8 +158,24 @@ static PyObject* _make_stat_result(PyTypeObject *stat_result_type, const struct 
     return v;
 }
 
+/* The canister's filesystem holds the host's files: every function below
+ * that reaches it refuses outside the main interpreter. The module itself
+ * must still import there, as importlib's bootstrap imports it in every
+ * interpreter. */
+static int _posix_main_only(const char *function) {
+    if (PyInterpreterState_Get() == PyInterpreterState_Main()) {
+        return 0;
+    }
+    PyErr_Format(PyExc_PermissionError,
+                 "posix.%s is not available outside the main interpreter",
+                 function);
+    return -1;
+}
+
 /* --- posix.stat(path, *, dir_fd=None, follow_symlinks=True) --- */
 static PyObject* _posix_stat(PyObject *self, PyObject *args, PyObject *kwargs) {
+    if (_posix_main_only("stat") < 0)
+        return NULL;
     static char *kwlist[] = {"path", "dir_fd", "follow_symlinks", NULL};
     PyObject *path_obj;
     PyObject *dir_fd = Py_None;
@@ -196,6 +213,8 @@ static PyObject* _posix_stat(PyObject *self, PyObject *args, PyObject *kwargs) {
 
 /* --- posix.lstat(path, *, dir_fd=None) --- */
 static PyObject* _posix_lstat(PyObject *self, PyObject *args, PyObject *kwargs) {
+    if (_posix_main_only("lstat") < 0)
+        return NULL;
     static char *kwlist[] = {"path", "dir_fd", NULL};
     PyObject *path_obj;
     PyObject *dir_fd = Py_None;
@@ -224,6 +243,8 @@ static PyObject* _posix_lstat(PyObject *self, PyObject *args, PyObject *kwargs) 
 
 /* --- posix.getcwd() --- */
 static PyObject* _posix_getcwd(PyObject *self, PyObject *args) {
+    if (_posix_main_only("getcwd") < 0)
+        return NULL;
     char buf[4096];
     if (getcwd(buf, sizeof(buf)) != NULL) {
         return PyUnicode_FromString(buf);
@@ -233,6 +254,8 @@ static PyObject* _posix_getcwd(PyObject *self, PyObject *args) {
 
 /* --- posix.listdir(path='.') --- */
 static PyObject* _posix_listdir(PyObject *self, PyObject *args) {
+    if (_posix_main_only("listdir") < 0)
+        return NULL;
     const char *path = ".";
     if (!PyArg_ParseTuple(args, "|s", &path))
         return NULL;
@@ -274,6 +297,8 @@ static PyObject* _posix_listdir(PyObject *self, PyObject *args) {
 
 /* --- posix.mkdir(path, mode=0o777, *, dir_fd=None) --- */
 static PyObject* _posix_mkdir(PyObject *self, PyObject *args, PyObject *kwargs) {
+    if (_posix_main_only("mkdir") < 0)
+        return NULL;
     static char *kwlist[] = {"path", "mode", "dir_fd", NULL};
     const char *path;
     int mode = 0777;
@@ -293,6 +318,8 @@ static PyObject* _posix_mkdir(PyObject *self, PyObject *args, PyObject *kwargs) 
 
 /* --- posix.unlink(path, *, dir_fd=None) --- */
 static PyObject* _posix_unlink(PyObject *self, PyObject *args, PyObject *kwargs) {
+    if (_posix_main_only("unlink") < 0)
+        return NULL;
     static char *kwlist[] = {"path", "dir_fd", NULL};
     const char *path;
     PyObject *dir_fd = Py_None;
@@ -311,6 +338,8 @@ static PyObject* _posix_unlink(PyObject *self, PyObject *args, PyObject *kwargs)
 
 /* --- posix.rmdir(path, *, dir_fd=None) --- */
 static PyObject* _posix_rmdir(PyObject *self, PyObject *args, PyObject *kwargs) {
+    if (_posix_main_only("rmdir") < 0)
+        return NULL;
     static char *kwlist[] = {"path", "dir_fd", NULL};
     const char *path;
     PyObject *dir_fd = Py_None;
@@ -329,6 +358,8 @@ static PyObject* _posix_rmdir(PyObject *self, PyObject *args, PyObject *kwargs) 
 
 /* --- posix.rename(src, dst, *, src_dir_fd=None, dst_dir_fd=None) --- */
 static PyObject* _posix_rename(PyObject *self, PyObject *args, PyObject *kwargs) {
+    if (_posix_main_only("rename") < 0)
+        return NULL;
     static char *kwlist[] = {"src", "dst", "src_dir_fd", "dst_dir_fd", NULL};
     const char *src;
     const char *dst;
@@ -656,14 +687,65 @@ extern PyObject* PyMarshal_Init(void);
 extern PyObject* PyInit__imp(void);
 extern PyObject* _PyWarnings_Init(void);
 
-/* Subinterpreter sandbox primitive (basilisk_sandbox.c). Its Py_mod_exec
- * slot refuses to initialize anywhere but the MAIN interpreter, so listing
- * it in the (global) inittab does not expose it to sandboxed code. */
+/* Subinterpreter sandbox primitive (basilisk_sandbox.c). Its create slot
+ * refuses anywhere but the MAIN interpreter, and so does each of its
+ * functions, so listing it in the (global) inittab does not expose it to
+ * sandboxed code. */
 extern PyObject* PyInit__basilisk_sandbox(void);
 
 /* dynload_shlib.o removed — no shared library loading on WASI/IC */
 const char *_PyImport_DynLoadFiletab[] = { NULL };
 
+/* What each module gives a sandbox, and why a sandbox may have it.
+ *
+ * Every module below is multi-phase and declares per-interpreter GIL
+ * support: each interpreter gets its own instance and its own state. A
+ * sandbox can make a fresh instance of any of them with
+ * _imp.create_builtin(), so a module whose functions must not work in a
+ * sandbox has to refuse there itself; removing an attribute is not enough.
+ * _imp._override_multi_interp_extensions_check() lets a sandbox switch off
+ * check_multi_interp_extensions for itself; that opens no entry here, as
+ * every one is multi-phase, but it lets a sandbox reload the core modules
+ * sys and builtins (basilisk_sandbox.c keeps that harmless; see
+ * remove_unaudited_sys_functions). _basilisk_ic and the Cedar module are
+ * not in this table: the host creates them in the main interpreter's
+ * sys.modules only, so no sandbox can create them.
+ *
+ *   posix        needed when any interpreter is created (importlib's
+ *                bootstrap imports it); every function that reaches the
+ *                canister's filesystem refuses outside the main
+ *                interpreter (fspath alone touches nothing).
+ *   _io          needed when any interpreter is created (sys streams,
+ *                open()); StringIO and BytesIO work in memory. Opening a
+ *                file or descriptor raises the "open" audit event, which
+ *                basilisk_sandbox.c's audit hook refuses in a sandbox;
+ *                spawn drops the streams CPython opened on fds 0-2.
+ *   _abc _codecs _functools _string _struct _typing _json
+ *                computation on the objects passed in; any state is the
+ *                interpreter's own.
+ *   _stat errno  constants and predicates on numbers.
+ *   _collections _operator _sre _signal
+ *                empty stubs.
+ *   _thread      stub: no threads, locks that never block. importlib's
+ *                bootstrap needs it in every interpreter.
+ *   _weakref     weak references to the interpreter's own objects.
+ *   atexit       callbacks of the interpreter itself, run at its teardown.
+ *   gc           the interpreter's own collector; get_objects,
+ *                get_referrers and get_referents (which can hand out
+ *                objects still being built) are refused by the audit hook.
+ *   marshal      conversion of the interpreter's own objects to bytes and
+ *                back; importlib's bootstrap needs it. In a sandbox the
+ *                audit hook allows loads only of the image's frozen
+ *                modules, and refuses dumps and load.
+ *   _imp         the import system's builtin and frozen-module loader. No
+ *                dynamic loading on WASI (create_dynamic is absent).
+ *                docs/SUBINTERPRETER_AUDIT.md (D10) lists what each of its
+ *                functions and those of sys, gc, _thread and _weakref
+ *                reach.
+ *   _warnings    the interpreter's own warning filters.
+ *   _basilisk_sandbox
+ *                refuses to exist outside the main interpreter.
+ */
 struct _inittab _PyImport_Inittab[] = {
     /* Core modules for Py_Initialize */
     {"posix", PyInit_posix},
@@ -691,7 +773,7 @@ struct _inittab _PyImport_Inittab[] = {
     {"_json", PyInit__json},
 
     /* Sandbox spawn/teardown primitive — main interpreter ONLY (enforced
-     * by the module's own exec-slot guard) */
+     * by the module's own create slot and by each of its functions) */
     {"_basilisk_sandbox", PyInit__basilisk_sandbox},
 
     /* Internal modules (always needed by interpreter core) */

@@ -6,7 +6,7 @@ integration test can assert on exact outcomes without a trap hiding detail.
 
 import _basilisk_sandbox as sb
 
-from basilisk import update, Vec
+from basilisk import ic, nat64, update, Vec
 from basilisk.sandbox import (
     BudgetExceeded,
     DictCommitter,
@@ -284,7 +284,7 @@ def compute(base=0, factors=None):
             results.append("FAIL missing function did not raise")
         except RuntimeError as e:
             results.append("PASS missing function -> text-only RuntimeError"
-                           if "no callable" in str(e)
+                           if "no function" in str(e)
                            else f"FAIL wrong error: {e}")
     finally:
         sb.close_subinterpreter(handle)
@@ -796,6 +796,208 @@ def test_end_to_end() -> Vec[str]:
                    else f"FAIL e2e result: n={n} store={store}")
 
     return results
+
+
+def _spawn_with(source, allowed=(), handler=None):
+    h = sb.sha256(source)
+    sb.approve_hash(h)
+    return sb.spawn_subinterpreter(source, h, "ctx", allowed, handler)
+
+
+def _refused(results, label, fn, needle):
+    """PASS when fn() raises an error whose text holds `needle`."""
+    try:
+        fn()
+        results.append(f"FAIL {label}: accepted")
+    except Exception as e:  # noqa: BLE001 - report, don't trap
+        results.append(f"PASS {label}" if needle in str(e)
+                       else f"FAIL {label}: {type(e).__name__}: {e}")
+
+
+@update
+def test_sandbox_hardening() -> Vec[str]:
+    """What the sandbox refuses at its edges, on-wasm (the host harness in
+    tests/subinterp_harness covers the same ground in more detail)."""
+    results = []
+
+    hd = _spawn_with("class L(list): pass\n"
+                     "def get():\n"
+                     "    return {'k': L([1])}\n")
+    try:
+        _refused(results, "a list subclass does not cross the boundary",
+                 lambda: sb.call_in_subinterpreter(hd, "get"),
+                 "type L cannot cross")
+    finally:
+        sb.close_subinterpreter(hd)
+
+    hd = _spawn_with("def get():\n"
+                     "    return [chr(0xD800)]\n")
+    try:
+        _refused(results, "a lone surrogate does not cross the boundary",
+                 lambda: sb.call_in_subinterpreter(hd, "get"),
+                 "not encodable as UTF-8")
+    finally:
+        sb.close_subinterpreter(hd)
+
+    hd = _spawn_with("bound = [3, 1, 2].sort\n")
+    try:
+        _refused(results, "a bound method is not an entry point",
+                 lambda: sb.call_in_subinterpreter(hd, "bound"),
+                 "no function named")
+    finally:
+        sb.close_subinterpreter(hd)
+
+    err = _spawn_ok(
+        "import _imp\n"
+        "class Spec:\n"
+        "    name = '_basilisk_sandbox'\n"
+        "try:\n"
+        "    _imp.create_builtin(Spec())\n"
+        "    created = True\n"
+        "except ImportError:\n"
+        "    created = False\n"
+        "assert not created, '_basilisk_sandbox created'\n")
+    results.append("PASS _imp.create_builtin cannot create the sandbox module"
+                   if err is None else f"FAIL create_builtin: {err}")
+
+    for label, attempt in (
+        ("open() refused in a sandbox", "open('/sandbox-was-here', 'w')"),
+        ("posix.listdir refused in a sandbox",
+         "__import__('posix').listdir('/')"),
+        ("posix.unlink refused in a sandbox",
+         "__import__('posix').unlink('/x')"),
+    ):
+        err = _spawn_ok("try:\n"
+                        f"    {attempt}\n"
+                        "    reached = True\n"
+                        "except PermissionError:\n"
+                        "    reached = False\n"
+                        "assert not reached, 'reached the filesystem'\n")
+        results.append(f"PASS {label}" if err is None
+                       else f"FAIL {label}: {err}")
+
+    err = _spawn_ok("import sys\n"
+                    "assert sys.stdout is None and sys.__stderr__ is None\n")
+    results.append("PASS no standard streams in a sandbox" if err is None
+                   else f"FAIL standard streams: {err}")
+
+    for label, attempt in (
+        ("sys._current_frames refused in a sandbox",
+         "__import__('sys')._current_frames()"),
+        ("code.replace refused in a sandbox",
+         "(lambda: 1).__code__.replace(co_name='x')"),
+        ("marshal.loads refused in a sandbox",
+         "__import__('marshal').loads(b'N')"),
+    ):
+        err = _spawn_ok("try:\n"
+                        f"    {attempt}\n"
+                        "    allowed = True\n"
+                        "except PermissionError:\n"
+                        "    allowed = False\n"
+                        "assert not allowed, 'allowed'\n")
+        results.append(f"PASS {label}" if err is None
+                       else f"FAIL {label}: {err}")
+
+    err = _spawn_ok("assert 'x'.encode('cp1252') == b'x'\n"
+                    "ns = {}\n"
+                    "exec(compile('y = 2', 'text', 'exec'), ns)\n"
+                    "assert ns['y'] == 2\n")
+    results.append("PASS frozen imports and exec(compile()) work in a sandbox"
+                   if err is None else f"FAIL allowed events: {err}")
+
+    calls = []
+
+    def note(context_id, action, kwargs):
+        calls.append(kwargs.get("where"))
+        return None
+
+    hd = _spawn_with("import atexit\n"
+                     "atexit.register(lambda: rpc('note', where='atexit'))\n"
+                     "def spin():\n"
+                     "    while True:\n"
+                     "        pass\n"
+                     "atexit.register(spin)\n",
+                     ("note",), note)
+    sb.close_subinterpreter(hd)
+    results.append("PASS teardown is metered and cannot call the host"
+                   if calls == [] else f"FAIL teardown called the host: {calls}")
+
+    src = ("class Loud(Exception):\n"
+           "    def __str__(self):\n"
+           "        while True:\n"
+           "            pass\n"
+           "def spend():\n"
+           "    raise Loud()\n")
+    h = sb.sha256(src)
+    sb.approve_hash(h)
+    hd = sb.spawn_subinterpreter(src, h, "", (), None, 50000)
+    try:
+        _refused(results, "a spent sandbox is reported as spent",
+                 lambda: sb.call_in_subinterpreter(hd, "spend"),
+                 "instruction budget (50000) exhausted")
+    finally:
+        sb.close_subinterpreter(hd)
+
+    src = ("kept = None\n"
+           "def hold(n):\n"
+           "    global kept\n"
+           "    kept = bytearray(n * 1024 * 1024)\n")
+    h = sb.sha256(src)
+    sb.approve_hash(h)
+    hd = sb.spawn_subinterpreter(src, h, "", (), None, 10_000_000,
+                                 8 * 1024 * 1024)
+    try:
+        sb.call_in_subinterpreter(hd, "hold", {"n": 4})
+        _refused(results, "a sandbox holds no more than its memory cap",
+                 lambda: sb.call_in_subinterpreter(hd, "hold", {"n": 16}),
+                 "MemoryError")
+    finally:
+        sb.close_subinterpreter(hd)
+
+    unused = "".join(f"        v{i} = 0\n" for i in range(2000))
+    src = ("import sys\n"
+           "sys.setrecursionlimit(10000)\n"
+           "def deep(n):\n"
+           "    if n < 0:\n" + unused +
+           "    return deep(n - 1) if n else 0\n")
+    h = sb.sha256(src)
+    sb.approve_hash(h)
+    hd = sb.spawn_subinterpreter(src, h, "", (), None, 100_000_000,
+                                 24 * 1024 * 1024)
+    try:
+        _refused(results, "call frames count against the memory cap",
+                 lambda: sb.call_in_subinterpreter(hd, "deep", {"n": 9000}),
+                 "memory cap of 25165824 bytes reached")
+    finally:
+        sb.close_subinterpreter(hd)
+
+    _refused(results, "a NaN fails a field's limits",
+             lambda: commit_result(
+                 {"writes": [{"cls": "Order", "id": "o1",
+                              "fields": {"discount": float("nan")}}]},
+                 {"classes": {"Order": "read_write"}},
+                 {"Order": {"discount": {"type": float, "min": 0,
+                                         "max": 100}}},
+                 DictCommitter({})),
+             "not a finite number")
+
+    return results
+
+
+@update
+def main_workload_instructions() -> nat64:
+    """Instructions a fixed main-interpreter workload takes, for comparing
+    the cost of the sandbox's allocator wrapper (installed at the first
+    spawn): call it on a fresh canister, spawn once, and call it again."""
+    start = ic.performance_counter(0)
+    rows = [{"id": str(i), "n": i, "tags": [str(i % 7)] * 3}
+            for i in range(20_000)]
+    index = {row["id"]: row for row in rows}
+    total = sum(index[str(i)]["n"] for i in range(0, 20_000, 3))
+    text = "".join(row["id"] for row in rows[:5_000])
+    del rows, index
+    assert total > 0 and text
+    return ic.performance_counter(0) - start
 
 
 @update
