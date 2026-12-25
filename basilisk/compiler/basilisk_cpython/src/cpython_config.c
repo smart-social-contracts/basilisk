@@ -78,7 +78,8 @@ int _PyPerfTrampoline_Fini(void) { return 0; }
 void _PyPerfTrampoline_FreeArenas(void) {}
 
 /* Enhanced posix stub — posixmodule.o removed to save ~457K.
- * Provides real filesystem access via ic-wasi-polyfill's virtual filesystem.
+ * Provides real filesystem access via ic-wasi-polyfill's virtual filesystem,
+ * in the main interpreter only.
  *
  * ic-wasi-polyfill (already a dependency) intercepts all WASI syscalls and
  * provides a virtual in-memory filesystem. This stub forwards key posix
@@ -157,8 +158,24 @@ static PyObject* _make_stat_result(PyTypeObject *stat_result_type, const struct 
     return v;
 }
 
+/* The canister's filesystem holds the host's files: every function below
+ * that reaches it refuses outside the main interpreter. The module itself
+ * must still import there, as importlib's bootstrap imports it in every
+ * interpreter. */
+static int _posix_main_only(const char *function) {
+    if (PyInterpreterState_Get() == PyInterpreterState_Main()) {
+        return 0;
+    }
+    PyErr_Format(PyExc_PermissionError,
+                 "posix.%s is not available outside the main interpreter",
+                 function);
+    return -1;
+}
+
 /* --- posix.stat(path, *, dir_fd=None, follow_symlinks=True) --- */
 static PyObject* _posix_stat(PyObject *self, PyObject *args, PyObject *kwargs) {
+    if (_posix_main_only("stat") < 0)
+        return NULL;
     static char *kwlist[] = {"path", "dir_fd", "follow_symlinks", NULL};
     PyObject *path_obj;
     PyObject *dir_fd = Py_None;
@@ -196,6 +213,8 @@ static PyObject* _posix_stat(PyObject *self, PyObject *args, PyObject *kwargs) {
 
 /* --- posix.lstat(path, *, dir_fd=None) --- */
 static PyObject* _posix_lstat(PyObject *self, PyObject *args, PyObject *kwargs) {
+    if (_posix_main_only("lstat") < 0)
+        return NULL;
     static char *kwlist[] = {"path", "dir_fd", NULL};
     PyObject *path_obj;
     PyObject *dir_fd = Py_None;
@@ -224,6 +243,8 @@ static PyObject* _posix_lstat(PyObject *self, PyObject *args, PyObject *kwargs) 
 
 /* --- posix.getcwd() --- */
 static PyObject* _posix_getcwd(PyObject *self, PyObject *args) {
+    if (_posix_main_only("getcwd") < 0)
+        return NULL;
     char buf[4096];
     if (getcwd(buf, sizeof(buf)) != NULL) {
         return PyUnicode_FromString(buf);
@@ -233,6 +254,8 @@ static PyObject* _posix_getcwd(PyObject *self, PyObject *args) {
 
 /* --- posix.listdir(path='.') --- */
 static PyObject* _posix_listdir(PyObject *self, PyObject *args) {
+    if (_posix_main_only("listdir") < 0)
+        return NULL;
     const char *path = ".";
     if (!PyArg_ParseTuple(args, "|s", &path))
         return NULL;
@@ -274,6 +297,8 @@ static PyObject* _posix_listdir(PyObject *self, PyObject *args) {
 
 /* --- posix.mkdir(path, mode=0o777, *, dir_fd=None) --- */
 static PyObject* _posix_mkdir(PyObject *self, PyObject *args, PyObject *kwargs) {
+    if (_posix_main_only("mkdir") < 0)
+        return NULL;
     static char *kwlist[] = {"path", "mode", "dir_fd", NULL};
     const char *path;
     int mode = 0777;
@@ -293,6 +318,8 @@ static PyObject* _posix_mkdir(PyObject *self, PyObject *args, PyObject *kwargs) 
 
 /* --- posix.unlink(path, *, dir_fd=None) --- */
 static PyObject* _posix_unlink(PyObject *self, PyObject *args, PyObject *kwargs) {
+    if (_posix_main_only("unlink") < 0)
+        return NULL;
     static char *kwlist[] = {"path", "dir_fd", NULL};
     const char *path;
     PyObject *dir_fd = Py_None;
@@ -311,6 +338,8 @@ static PyObject* _posix_unlink(PyObject *self, PyObject *args, PyObject *kwargs)
 
 /* --- posix.rmdir(path, *, dir_fd=None) --- */
 static PyObject* _posix_rmdir(PyObject *self, PyObject *args, PyObject *kwargs) {
+    if (_posix_main_only("rmdir") < 0)
+        return NULL;
     static char *kwlist[] = {"path", "dir_fd", NULL};
     const char *path;
     PyObject *dir_fd = Py_None;
@@ -329,6 +358,8 @@ static PyObject* _posix_rmdir(PyObject *self, PyObject *args, PyObject *kwargs) 
 
 /* --- posix.rename(src, dst, *, src_dir_fd=None, dst_dir_fd=None) --- */
 static PyObject* _posix_rename(PyObject *self, PyObject *args, PyObject *kwargs) {
+    if (_posix_main_only("rename") < 0)
+        return NULL;
     static char *kwlist[] = {"src", "dst", "src_dir_fd", "dst_dir_fd", NULL};
     const char *src;
     const char *dst;
@@ -679,10 +710,14 @@ const char *_PyImport_DynLoadFiletab[] = { NULL };
  * only, so no sandbox can create them.
  *
  *   posix        needed when any interpreter is created (importlib's
- *                bootstrap imports it); its functions reach the canister's
- *                filesystem.
+ *                bootstrap imports it); every function that reaches the
+ *                canister's filesystem refuses outside the main
+ *                interpreter (fspath alone touches nothing).
  *   _io          needed when any interpreter is created (sys streams,
- *                open()); StringIO and BytesIO work in memory.
+ *                open()); StringIO and BytesIO work in memory. Opening a
+ *                file or descriptor raises the "open" audit event, which
+ *                basilisk_sandbox.c's audit hook refuses in a sandbox;
+ *                spawn drops the streams CPython opened on fds 0-2.
  *   _abc _codecs _functools _string _struct _typing _json
  *                computation on the objects passed in; any state is the
  *                interpreter's own.

@@ -860,6 +860,27 @@ def test_sandbox_hardening() -> Vec[str]:
     results.append("PASS _imp.create_builtin cannot create the sandbox module"
                    if err is None else f"FAIL create_builtin: {err}")
 
+    for label, attempt in (
+        ("open() refused in a sandbox", "open('/sandbox-was-here', 'w')"),
+        ("posix.listdir refused in a sandbox",
+         "__import__('posix').listdir('/')"),
+        ("posix.unlink refused in a sandbox",
+         "__import__('posix').unlink('/x')"),
+    ):
+        err = _spawn_ok("try:\n"
+                        f"    {attempt}\n"
+                        "    reached = True\n"
+                        "except PermissionError:\n"
+                        "    reached = False\n"
+                        "assert not reached, 'reached the filesystem'\n")
+        results.append(f"PASS {label}" if err is None
+                       else f"FAIL {label}: {err}")
+
+    err = _spawn_ok("import sys\n"
+                    "assert sys.stdout is None and sys.__stderr__ is None\n")
+    results.append("PASS no standard streams in a sandbox" if err is None
+                   else f"FAIL standard streams: {err}")
+
     return results
 
 

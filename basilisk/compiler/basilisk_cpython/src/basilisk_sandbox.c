@@ -612,6 +612,65 @@ static int normalize_hash(const char *in, char out[65]) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Audit hook                                                          */
+/*                                                                     */
+/* One C audit hook, added at the first spawn, so it is in place before */
+/* any sandbox exists. CPython calls it for every audit event of every */
+/* interpreter; it acts only outside the main interpreter, where it    */
+/* refuses what a sandbox must not do. A sandbox cannot remove a C     */
+/* hook.                                                               */
+/* ------------------------------------------------------------------ */
+
+/* Set while spawn is inside Py_NewInterpreterFromConfig. Only CPython's
+ * own initialization of the new interpreter runs then, never sandboxed
+ * code, and it opens the standard streams on file descriptors 0-2 (which
+ * the bootstrap drops again). */
+static int sandbox_creating = 0;
+
+/* Set by the hook itself when it sees the probe event, so spawn knows the
+ * hook is active, not just that adding it returned. */
+static int audit_hook_active = 0;
+static const char AUDIT_PROBE[] = "_basilisk_sandbox.audit_hook_probe";
+
+static int sandbox_audit_hook(const char *event, PyObject *args,
+                              void *data) {
+    if (strcmp(event, AUDIT_PROBE) == 0) {
+        audit_hook_active = 1;
+        return 0;
+    }
+    PyThreadState *ts = PyThreadState_GetUnchecked();
+    if (ts == NULL || sandbox_creating ||
+        PyThreadState_GetInterpreter(ts) == PyInterpreterState_Main()) {
+        return 0;
+    }
+    /* Files and file descriptors are the host's ("open" covers open(),
+     * io.open, _io.FileIO by name or by descriptor, and io.open_code). */
+    if (strcmp(event, "open") == 0) {
+        PyErr_Format(PyExc_PermissionError,
+                     "%s is not available in a sandbox", event);
+        return -1;
+    }
+    return 0;
+}
+
+static int ensure_audit_hook(void) {
+    if (audit_hook_active) {
+        return 0;
+    }
+    if (PySys_AddAuditHook(sandbox_audit_hook, NULL) < 0 ||
+        PySys_Audit(AUDIT_PROBE, NULL) < 0) {
+        return -1;
+    }
+    if (!audit_hook_active) {
+        PyErr_SetString(PyExc_RuntimeError,
+                        "refusing to spawn: the sandbox audit hook could "
+                        "not be installed");
+        return -1;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* Spawn / close                                                       */
 /* ------------------------------------------------------------------ */
 
@@ -896,6 +955,9 @@ static PyObject *sandbox_spawn(PyObject *self, PyObject *args) {
                         "approved-hash registry");
         return NULL;
     }
+    if (ensure_audit_hook() != 0) {
+        return NULL;
+    }
 
     /* --- 2. Allocate a handle --- */
     int idx = -1;
@@ -955,7 +1017,9 @@ static PyObject *sandbox_spawn(PyObject *self, PyObject *args) {
     PyThreadState *sub_ts = NULL;
     PyInterpreterConfig config = sandbox_interp_config();
 
+    sandbox_creating = 1;
     PyStatus status = Py_NewInterpreterFromConfig(&sub_ts, &config);
+    sandbox_creating = 0;
     if (PyStatus_Exception(status)) {
         /* No interpreter was created; we are still on main. */
         PyThreadState_Swap(main_ts);
@@ -973,15 +1037,21 @@ static PyObject *sandbox_spawn(PyObject *self, PyObject *args) {
 
     char errbuf[1024];
 
-    /* --- 4. Minimal bootstrap: no import paths into host-visible files.
-     * Frozen/builtin modules remain importable via sys.meta_path; that is
-     * the intended surface (see audit addendum section C/D). --- */
+    /* --- 4. Minimal bootstrap: no import paths into host-visible files,
+     * and no standard streams (CPython opened them on file descriptors 0-2
+     * while it created the interpreter; print() without a stream does
+     * nothing). Frozen/builtin modules remain importable via
+     * sys.meta_path; that is the intended surface (see audit addendum
+     * section C/D). --- */
     {
+        static const char *const streams[] = {
+            "stdin", "stdout", "stderr",
+            "__stdin__", "__stdout__", "__stderr__", NULL};
         PyObject *sys_path = PyList_New(0);
-        int rc = -1;
-        if (sys_path != NULL) {
-            rc = PySys_SetObject("path", sys_path);
-            Py_DECREF(sys_path);
+        int rc = sys_path != NULL ? PySys_SetObject("path", sys_path) : -1;
+        Py_XDECREF(sys_path);
+        for (int i = 0; rc == 0 && streams[i] != NULL; i++) {
+            rc = PySys_SetObject(streams[i], Py_None);
         }
         if (rc != 0) {
             capture_error_text(errbuf, sizeof(errbuf));

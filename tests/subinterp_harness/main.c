@@ -189,10 +189,11 @@ int main(void) {
                 "assert isinstance(lock, b5k_thread.LockType)\n"
             ) == 0, "subinterpreter: _thread heap type via PyType_FromSpec");
 
+            /* Only the main interpreter may stat (see the files checks
+             * below); the module and its per-module type exist here. */
             CHECK(run(
                 "import b5k_posix\n"
-                "st = b5k_posix.stat('.')\n"
-                "assert isinstance(st, b5k_posix.stat_result)\n"
+                "assert isinstance(b5k_posix.stat_result, type)\n"
             ) == 0, "subinterpreter: posix with per-module stat_result");
 
             void *sub_stat_result = attr_identity("b5k_posix", "stat_result");
@@ -217,6 +218,77 @@ int main(void) {
             Py_EndInterpreter(sub_ts);
             PyThreadState_Swap(main_ts);
         }
+    }
+
+    /* The next two create interpreters directly, not through spawn. Once
+     * a sandbox has been spawned, the sandbox's audit hook treats every
+     * interpreter but the main one as a sandbox, and CPython cannot open
+     * such an interpreter's standard streams, so they run first. */
+    /* --- Repeated spawn/teardown: per-module state lifecycle smoke --- */
+    {
+        int cycles_ok = 1;
+        for (int i = 0; i < 100 && cycles_ok; i++) {
+            PyThreadState_Swap(NULL);
+            PyThreadState *sub_ts = NULL;
+            PyInterpreterConfig config = sandbox_config();
+            PyStatus status = Py_NewInterpreterFromConfig(&sub_ts, &config);
+            if (PyStatus_Exception(status)) {
+                cycles_ok = 0;
+                PyThreadState_Swap(main_ts);
+                break;
+            }
+            if (run("import b5k_thread, b5k_posix\n"
+                    "l = b5k_thread.allocate_lock()\n"
+                    "t = b5k_posix.stat_result\n") != 0) {
+                cycles_ok = 0;
+            }
+            Py_EndInterpreter(sub_ts);
+            PyThreadState_Swap(main_ts);
+        }
+        CHECK(cycles_ok, "100x spawn/import/teardown cycles");
+    }
+
+    /* Each function of _basilisk_sandbox refuses outside the main
+     * interpreter, even when it is reached as an object. */
+    {
+        static const char *const names[] = {
+            "spawn_subinterpreter", "close_subinterpreter",
+            "call_in_subinterpreter", "approve_hash", "revoke_hash",
+            "sha256", "wasm_memory_pages", NULL};
+        PyObject *fns[8] = {NULL};
+        PyObject *mod = PyImport_ImportModule("_basilisk_sandbox");
+        int ok = mod != NULL;
+        for (int i = 0; ok && names[i] != NULL; i++) {
+            fns[i] = PyObject_GetAttrString(mod, names[i]);
+            ok = fns[i] != NULL;
+        }
+        PyThreadState *sub_ts = NULL;
+        PyInterpreterConfig config = sandbox_config();
+        PyThreadState_Swap(NULL);
+        if (ok && !PyStatus_Exception(
+                      Py_NewInterpreterFromConfig(&sub_ts, &config))) {
+            for (int i = 0; names[i] != NULL; i++) {
+                PyObject *r = PyObject_CallNoArgs(fns[i]);
+                int refused = r == NULL &&
+                              PyErr_ExceptionMatches(PyExc_PermissionError);
+                if (!refused) {
+                    printf("  %s did not refuse\n", names[i]);
+                    ok = 0;
+                }
+                Py_XDECREF(r);
+                PyErr_Clear();
+            }
+            Py_EndInterpreter(sub_ts);
+        } else {
+            ok = 0;
+        }
+        PyThreadState_Swap(main_ts);
+        for (int i = 0; names[i] != NULL; i++) {
+            Py_XDECREF(fns[i]);
+        }
+        Py_XDECREF(mod);
+        CHECK(ok, "escape: every _basilisk_sandbox function refuses "
+                  "outside the main interpreter");
     }
 
     /* --- Sandbox primitive (_basilisk_sandbox) tests --- */
@@ -879,72 +951,78 @@ int main(void) {
         "sb.close_subinterpreter(sb.spawn_subinterpreter(src, h))\n"
     ) == 0, "escape: _imp.create_builtin cannot create _basilisk_sandbox");
 
-    /* Each function of _basilisk_sandbox refuses outside the main
-     * interpreter, even when it is reached as an object. */
-    {
-        static const char *const names[] = {
-            "spawn_subinterpreter", "close_subinterpreter",
-            "call_in_subinterpreter", "approve_hash", "revoke_hash",
-            "sha256", "wasm_memory_pages", NULL};
-        PyObject *fns[8] = {NULL};
-        PyObject *mod = PyImport_ImportModule("_basilisk_sandbox");
-        int ok = mod != NULL;
-        for (int i = 0; ok && names[i] != NULL; i++) {
-            fns[i] = PyObject_GetAttrString(mod, names[i]);
-            ok = fns[i] != NULL;
-        }
-        PyThreadState *sub_ts = NULL;
-        PyInterpreterConfig config = sandbox_config();
-        PyThreadState_Swap(NULL);
-        if (ok && !PyStatus_Exception(
-                      Py_NewInterpreterFromConfig(&sub_ts, &config))) {
-            for (int i = 0; names[i] != NULL; i++) {
-                PyObject *r = PyObject_CallNoArgs(fns[i]);
-                int refused = r == NULL &&
-                              PyErr_ExceptionMatches(PyExc_PermissionError);
-                if (!refused) {
-                    printf("  %s did not refuse\n", names[i]);
-                    ok = 0;
-                }
-                Py_XDECREF(r);
-                PyErr_Clear();
-            }
-            Py_EndInterpreter(sub_ts);
-        } else {
-            ok = 0;
-        }
-        PyThreadState_Swap(main_ts);
-        for (int i = 0; names[i] != NULL; i++) {
-            Py_XDECREF(fns[i]);
-        }
-        Py_XDECREF(mod);
-        CHECK(ok, "escape: every _basilisk_sandbox function refuses "
-                  "outside the main interpreter");
-    }
+    /* --- No files: nothing in a sandbox reaches a file or descriptor --- */
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        "src = '''\n"
+        "import b5k_posix\n"
+        "attempts = {\n"
+        "    'stat': lambda: b5k_posix.stat('.'),\n"
+        "    'lstat': lambda: b5k_posix.lstat('.'),\n"
+        "    'getcwd': lambda: b5k_posix.getcwd(),\n"
+        "    'listdir': lambda: b5k_posix.listdir('.'),\n"
+        "    'mkdir': lambda: b5k_posix.mkdir('b5k-no-such-dir'),\n"
+        "    'unlink': lambda: b5k_posix.unlink('b5k-no-such-file'),\n"
+        "    'rmdir': lambda: b5k_posix.rmdir('b5k-no-such-dir'),\n"
+        "    'rename': lambda: b5k_posix.rename('b5k-a', 'b5k-b'),\n"
+        "}\n"
+        "for name, attempt in attempts.items():\n"
+        "    try:\n"
+        "        attempt()\n"
+        "        raise AssertionError('posix.' + name + ' ran')\n"
+        "    except PermissionError as e:\n"
+        "        assert 'posix.' + name + ' is not available' in str(e), e\n"
+        "assert b5k_posix.fspath('x') == 'x'\n"
+        "'''\n"
+        "h = sb.sha256(src)\n"
+        "sb.approve_hash(h)\n"
+        "sb.close_subinterpreter(sb.spawn_subinterpreter(src, h))\n"
+    ) == 0, "files: posix's filesystem functions refuse in a sandbox");
 
-    /* --- Repeated spawn/teardown: per-module state lifecycle smoke --- */
-    {
-        int cycles_ok = 1;
-        for (int i = 0; i < 100 && cycles_ok; i++) {
-            PyThreadState_Swap(NULL);
-            PyThreadState *sub_ts = NULL;
-            PyInterpreterConfig config = sandbox_config();
-            PyStatus status = Py_NewInterpreterFromConfig(&sub_ts, &config);
-            if (PyStatus_Exception(status)) {
-                cycles_ok = 0;
-                PyThreadState_Swap(main_ts);
-                break;
-            }
-            if (run("import b5k_thread, b5k_posix\n"
-                    "l = b5k_thread.allocate_lock()\n"
-                    "s = b5k_posix.stat('.')\n") != 0) {
-                cycles_ok = 0;
-            }
-            Py_EndInterpreter(sub_ts);
-            PyThreadState_Swap(main_ts);
-        }
-        CHECK(cycles_ok, "100x spawn/import/teardown cycles");
-    }
+    CHECK(run(
+        "import _basilisk_sandbox as sb\n"
+        "src = '''\n"
+        "import _io, io, sys\n"
+        "attempts = [\n"
+        "    lambda: open('/dev/null'),\n"
+        "    lambda: open('b5k-new-file', 'w'),\n"
+        "    lambda: _io.FileIO(0),\n"
+        "    lambda: _io.open(1, 'wb', closefd=False),\n"
+        "    lambda: io.open_code('/dev/null'),\n"
+        "]\n"
+        "for attempt in attempts:\n"
+        "    try:\n"
+        "        attempt()\n"
+        "        raise AssertionError('a file was opened')\n"
+        "    except PermissionError as e:\n"
+        "        assert 'open is not available' in str(e), e\n"
+        "for name in ('stdin', 'stdout', 'stderr',\n"
+        "             '__stdin__', '__stdout__', '__stderr__'):\n"
+        "    assert getattr(sys, name) is None, name\n"
+        "print('goes nowhere')\n"
+        "assert io.StringIO('in memory').read() == 'in memory'\n"
+        "'''\n"
+        /* A spawn that fails leaves no window open behind it. */
+        "bad = 'raise ValueError(1)'\n"
+        "sb.approve_hash(sb.sha256(bad))\n"
+        "try:\n"
+        "    sb.spawn_subinterpreter(bad, sb.sha256(bad))\n"
+        "except RuntimeError:\n"
+        "    pass\n"
+        "h = sb.sha256(src)\n"
+        "sb.approve_hash(h)\n"
+        "sb.close_subinterpreter(sb.spawn_subinterpreter(src, h))\n"
+    ) == 0, "files: open, _io and io.open_code refuse (also after a failed "
+            "spawn); no standard streams");
+
+    CHECK(run(
+        "import os, b5k_posix\n"
+        "with open(os.devnull) as f:\n"
+        "    f.read()\n"
+        "assert isinstance(b5k_posix.listdir('.'), list)\n"
+        "assert b5k_posix.stat('.').st_mode > 0\n"
+    ) == 0, "files: the main interpreter still opens and lists files");
+
 
     Py_Finalize();
 
