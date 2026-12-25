@@ -35,6 +35,12 @@ def test_print_text(canister):
     assert result == "hello"
 
 
+def test_text_with_nul_comes_back_whole(canister):
+    result = parse_candid_text(call_canister(canister, "print_text", '("a\\00b")', example_dir=EXAMPLE_DIR))
+    # The reply escapes the NUL character; what matters is that the text after it is still there.
+    assert result.startswith("a\\") and result.endswith("b")
+
+
 @pytest.mark.xfail(reason="icp-cli PocketIC returns -1 for large int; under investigation")
 def test_get_int(canister):
     result = parse_candid_text(call_canister(canister, "get_int", example_dir=EXAMPLE_DIR))

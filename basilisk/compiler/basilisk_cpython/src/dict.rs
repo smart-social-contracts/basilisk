@@ -3,8 +3,7 @@
 //! Provides a `PyDict` type that wraps CPython's dict C API.
 
 use crate::ffi;
-use crate::object::{make_cstring, PyError, PyObjectRef};
-use core::ffi::c_char;
+use crate::object::{PyError, PyObjectRef};
 
 /// A Python dict wrapper.
 ///
@@ -34,19 +33,7 @@ impl PyDict {
     ///
     /// Equivalent to `dict.set_item(key, value, vm)` in CPython.
     pub fn set_item_str(&self, key: &str, value: &PyObjectRef) -> Result<(), PyError> {
-        let c_key = make_cstring(key);
-        unsafe {
-            let result = ffi::PyDict_SetItemString(
-                self.inner.as_ptr(),
-                c_key.as_ptr() as *const c_char,
-                value.as_ptr(),
-            );
-            if result < 0 {
-                Err(PyError::fetch())
-            } else {
-                Ok(())
-            }
-        }
+        self.set_item(&PyObjectRef::from_str(key)?, value)
     }
 
     /// Set an item by Python object key.
@@ -65,17 +52,8 @@ impl PyDict {
     ///
     /// Equivalent to `dict.get_item(key, vm)` in CPython.
     pub fn get_item_str(&self, key: &str) -> Option<PyObjectRef> {
-        let c_key = make_cstring(key);
-        unsafe {
-            let item =
-                ffi::PyDict_GetItemString(self.inner.as_ptr(), c_key.as_ptr() as *const c_char);
-            if item.is_null() {
-                ffi::PyErr_Clear(); // Clear any KeyError
-                None
-            } else {
-                PyObjectRef::from_borrowed(item)
-            }
-        }
+        let py_key = PyObjectRef::from_str(key).ok()?;
+        self.get_item(&py_key).ok()
     }
 
     /// Get an item by Python object key. Returns error if not found.

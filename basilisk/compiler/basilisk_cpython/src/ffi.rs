@@ -101,6 +101,9 @@ extern "C" {
 // === Object Protocol ===
 
 extern "C" {
+    pub fn PyObject_GetAttr(o: *mut PyObject, attr_name: *mut PyObject) -> *mut PyObject;
+    pub fn PyObject_SetAttr(o: *mut PyObject, attr_name: *mut PyObject, v: *mut PyObject) -> c_int;
+    pub fn PyObject_HasAttr(o: *mut PyObject, attr_name: *mut PyObject) -> c_int;
     pub fn PyObject_GetAttrString(o: *mut PyObject, attr_name: *const c_char) -> *mut PyObject;
     pub fn PyObject_SetAttrString(
         o: *mut PyObject,
@@ -153,6 +156,7 @@ extern "C" {
     );
     pub fn PyErr_Restore(typ: *mut PyObject, value: *mut PyObject, traceback: *mut PyObject);
     pub fn PyErr_SetString(typ: *mut PyObject, message: *const c_char);
+    pub fn PyErr_SetObject(typ: *mut PyObject, value: *mut PyObject);
     pub fn PyErr_Format(exception: *mut PyObject, format: *const c_char, ...) -> *mut PyObject;
     pub fn PyErr_NormalizeException(
         exc: *mut *mut PyObject,

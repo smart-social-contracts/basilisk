@@ -131,7 +131,7 @@ impl Interpreter {
     ///
     /// Equivalent to `vm.run_code_string(scope, code, "")`.
     pub fn run_code_string(&self, code: &str) -> Result<PyObjectRef, PyError> {
-        let c_code = crate::object::make_cstring(code);
+        let c_code = crate::object::CString::new(code)?;
         unsafe {
             let result = ffi::PyRun_String(
                 c_code.as_ptr() as *const c_char,
@@ -149,7 +149,7 @@ impl Interpreter {
 
     /// Evaluate a Python expression and return the result.
     pub fn eval_expression(&self, expr: &str) -> Result<PyObjectRef, PyError> {
-        let c_expr = crate::object::make_cstring(expr);
+        let c_expr = crate::object::CString::new(expr)?;
         unsafe {
             let result = ffi::PyRun_String(
                 c_expr.as_ptr() as *const c_char,
@@ -179,7 +179,7 @@ impl Interpreter {
 
     /// Import a module by name.
     pub fn import_module(&self, name: &str) -> Result<PyObjectRef, PyError> {
-        let c_name = crate::object::make_cstring(name);
+        let c_name = crate::object::CString::new(name)?;
         unsafe {
             let module = ffi::PyImport_ImportModule(c_name.as_ptr() as *const c_char);
             if module.is_null() {
@@ -194,13 +194,9 @@ impl Interpreter {
     ///
     /// Equivalent to `vm.builtins.set_attr(name, value, vm)`.
     pub fn set_global(&self, name: &str, value: PyObjectRef) -> Result<(), PyError> {
-        let c_name = crate::object::make_cstring(name);
+        let key = PyObjectRef::from_str(name)?;
         unsafe {
-            let result = ffi::PyDict_SetItemString(
-                self.globals,
-                c_name.as_ptr() as *const c_char,
-                value.as_ptr(),
-            );
+            let result = ffi::PyDict_SetItem(self.globals, key.as_ptr(), value.as_ptr());
             if result < 0 {
                 Err(PyError::fetch())
             } else {
@@ -213,13 +209,13 @@ impl Interpreter {
     ///
     /// Equivalent to `scope.globals.get_item(name, vm)`.
     pub fn get_global(&self, name: &str) -> Result<PyObjectRef, PyError> {
-        let c_name = crate::object::make_cstring(name);
+        let key = PyObjectRef::from_str(name)?;
         unsafe {
-            let item = ffi::PyDict_GetItemString(self.globals, c_name.as_ptr() as *const c_char);
+            let item = ffi::PyDict_GetItem(self.globals, key.as_ptr());
             if item.is_null() {
                 Err(PyError::new("KeyError", &format!("'{}'", name)))
             } else {
-                // PyDict_GetItemString returns a borrowed ref
+                // PyDict_GetItem returns a borrowed ref
                 Ok(PyObjectRef::from_borrowed(item).unwrap())
             }
         }

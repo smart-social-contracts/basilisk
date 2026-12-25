@@ -63,9 +63,9 @@ impl PyObjectRef {
 
     /// Get an attribute by name. Equivalent to `getattr(obj, name)`.
     pub fn get_attr(&self, name: &str) -> Result<PyObjectRef, PyError> {
-        let c_name = CString::new(name);
+        let py_name = PyObjectRef::from_str(name)?;
         unsafe {
-            let result = ffi::PyObject_GetAttrString(self.ptr, c_name.as_ptr());
+            let result = ffi::PyObject_GetAttr(self.ptr, py_name.ptr);
             if result.is_null() {
                 Err(PyError::fetch())
             } else {
@@ -76,9 +76,9 @@ impl PyObjectRef {
 
     /// Set an attribute by name. Equivalent to `setattr(obj, name, value)`.
     pub fn set_attr(&self, name: &str, value: &PyObjectRef) -> Result<(), PyError> {
-        let c_name = CString::new(name);
+        let py_name = PyObjectRef::from_str(name)?;
         unsafe {
-            let result = ffi::PyObject_SetAttrString(self.ptr, c_name.as_ptr(), value.ptr);
+            let result = ffi::PyObject_SetAttr(self.ptr, py_name.ptr, value.ptr);
             if result < 0 {
                 Err(PyError::fetch())
             } else {
@@ -89,8 +89,10 @@ impl PyObjectRef {
 
     /// Check if object has an attribute.
     pub fn has_attr(&self, name: &str) -> bool {
-        let c_name = CString::new(name);
-        unsafe { ffi::PyObject_HasAttrString(self.ptr, c_name.as_ptr()) != 0 }
+        match PyObjectRef::from_str(name) {
+            Ok(py_name) => unsafe { ffi::PyObject_HasAttr(self.ptr, py_name.ptr) != 0 },
+            Err(_) => false,
+        }
     }
 
     // === Call protocol ===
@@ -198,12 +200,7 @@ impl PyObjectRef {
             if py_str.is_null() {
                 return Err(PyError::fetch());
             }
-            let c_str = ffi::PyUnicode_AsUTF8(py_str);
-            let result = if c_str.is_null() {
-                Err(PyError::fetch())
-            } else {
-                Ok(cstr_to_string(c_str))
-            };
+            let result = utf8_of(py_str).ok_or_else(PyError::fetch);
             ffi::Py_DecRef(py_str);
             result
         }
@@ -223,13 +220,10 @@ impl PyObjectRef {
                 ffi::PyErr_Clear();
                 "unknown".to_string()
             } else {
-                let c_str = ffi::PyUnicode_AsUTF8(name_attr);
-                let s = if c_str.is_null() {
+                let s = utf8_of(name_attr).unwrap_or_else(|| {
                     ffi::PyErr_Clear();
                     "unknown".to_string()
-                } else {
-                    cstr_to_string(c_str)
-                };
+                });
                 ffi::Py_DecRef(name_attr);
                 s
             };
@@ -259,12 +253,11 @@ impl PyObjectRef {
         }
     }
 
-    /// Create a Python string from a Rust &str.
+    /// Create a Python string from a Rust &str, NUL characters included.
     pub fn from_str(s: &str) -> Result<PyObjectRef, PyError> {
-        let c_str = CString::new(s);
         unsafe {
             let ptr = ffi::PyUnicode_FromStringAndSize(
-                c_str.as_ptr(),
+                s.as_ptr() as *const c_char,
                 s.len() as ffi::Py_ssize_t,
             );
             if ptr.is_null() {
@@ -337,16 +330,9 @@ impl PyObjectRef {
 
     // === Extraction methods ===
 
-    /// Extract as Rust String (from Python str).
+    /// Extract as Rust String (from Python str), NUL characters included.
     pub fn extract_str(&self) -> Result<String, PyError> {
-        unsafe {
-            let c_str = ffi::PyUnicode_AsUTF8(self.ptr);
-            if c_str.is_null() {
-                Err(PyError::fetch())
-            } else {
-                Ok(cstr_to_string(c_str))
-            }
-        }
+        unsafe { utf8_of(self.ptr).ok_or_else(PyError::fetch) }
     }
 
     /// Extract as i64 (from Python int).
@@ -463,13 +449,10 @@ impl PyError {
                     b"__name__\0".as_ptr() as *const c_char,
                 );
                 let name = if !name_attr.is_null() {
-                    let c_str = ffi::PyUnicode_AsUTF8(name_attr);
-                    let s = if !c_str.is_null() {
-                        cstr_to_string(c_str)
-                    } else {
+                    let s = utf8_of(name_attr).unwrap_or_else(|| {
                         ffi::PyErr_Clear();
                         "UnknownError".to_string()
-                    };
+                    });
                     ffi::Py_DecRef(name_attr);
                     s
                 } else {
@@ -502,13 +485,10 @@ impl PyError {
 
                 let str_obj = ffi::PyObject_Str(pvalue);
                 let msg = if !str_obj.is_null() {
-                    let c_str = ffi::PyUnicode_AsUTF8(str_obj);
-                    let s = if !c_str.is_null() {
-                        cstr_to_string(c_str)
-                    } else {
+                    let s = utf8_of(str_obj).unwrap_or_else(|| {
                         ffi::PyErr_Clear();
                         String::new()
-                    };
+                    });
                     ffi::Py_DecRef(str_obj);
                     s
                 } else {
@@ -554,19 +534,24 @@ impl fmt::Display for PyError {
     }
 }
 
-// === Helper: simple C string without std ===
+// === Helpers: text across the C boundary ===
 
-/// A minimal owned C string (null-terminated).
+/// A NUL-terminated copy of a Rust string, for the C functions that take
+/// `const char*`. Text with a NUL character inside is refused: such a
+/// function would read only the part before it.
 pub(crate) struct CString {
     data: Vec<u8>,
 }
 
 impl CString {
-    pub(crate) fn new(s: &str) -> Self {
+    pub(crate) fn new(s: &str) -> Result<Self, PyError> {
+        if s.as_bytes().contains(&0) {
+            return Err(PyError::new("ValueError", "embedded null character"));
+        }
         let mut data = Vec::with_capacity(s.len() + 1);
         data.extend_from_slice(s.as_bytes());
         data.push(0);
-        CString { data }
+        Ok(CString { data })
     }
 
     pub(crate) fn as_ptr(&self) -> *const c_char {
@@ -574,17 +559,27 @@ impl CString {
     }
 }
 
-/// Create a CString from a &str (convenience for other modules).
-pub(crate) fn make_cstring(s: &str) -> CString {
-    CString::new(s)
-}
-
-/// Convert a C string pointer to a Rust String.
-pub(crate) unsafe fn cstr_to_string(ptr: *const c_char) -> String {
-    let mut len = 0;
-    while *ptr.add(len) != 0 {
-        len += 1;
+/// The UTF-8 text of a Python str, with its full length.
+///
+/// Returns None with a Python exception set when `obj` is not a str or
+/// cannot be encoded (a lone surrogate).
+pub(crate) unsafe fn utf8_of(obj: *mut ffi::PyObject) -> Option<String> {
+    let mut size: ffi::Py_ssize_t = 0;
+    let data = ffi::PyUnicode_AsUTF8AndSize(obj, &mut size);
+    if data.is_null() {
+        return None;
     }
-    let slice = core::slice::from_raw_parts(ptr as *const u8, len);
-    String::from_utf8_lossy(slice).into_owned()
+    let bytes = core::slice::from_raw_parts(data as *const u8, size as usize);
+    match core::str::from_utf8(bytes) {
+        Ok(text) => Some(text.to_string()),
+        Err(_) => {
+            // CPython encodes strictly, so this does not happen; if it ever
+            // did, say so rather than hand back altered text.
+            ffi::PyErr_SetString(
+                ffi::PyExc_ValueError,
+                b"str is not valid UTF-8\0".as_ptr() as *const c_char,
+            );
+            None
+        }
+    }
 }

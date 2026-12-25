@@ -564,8 +564,11 @@ unsafe extern "C" fn ic_candid_encode(
             }
         }
         Err(e) => {
-            let msg = format!("candid_encode error: {}\0", e);
-            ffi::PyErr_SetString(ffi::PyExc_ValueError, msg.as_ptr() as *const core::ffi::c_char);
+            // The parser may quote the text back, NUL characters included,
+            // so the message goes in as a sized str rather than a C string.
+            if let Ok(msg) = PyObjectRef::from_str(&format!("candid_encode error: {}", e)) {
+                ffi::PyErr_SetObject(ffi::PyExc_ValueError, msg.as_ptr());
+            }
             core::ptr::null_mut()
         }
     }
