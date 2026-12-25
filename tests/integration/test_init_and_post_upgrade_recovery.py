@@ -58,7 +58,6 @@ def _upgrade():
         )
 
 
-@pytest.mark.xfail(reason="PocketIC may not call post_upgrade hook on canister upgrade", strict=False)
 def test_post_upgrade_succeeds(canister):
     _upgrade()
     result = parse_candid_text(call_canister(canister, "get_message", example_dir=EXAMPLE_DIR))
