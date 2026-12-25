@@ -954,6 +954,16 @@ def test_sandbox_hardening() -> Vec[str]:
     finally:
         sb.close_subinterpreter(hd)
 
+    _refused(results, "a NaN fails a field's limits",
+             lambda: commit_result(
+                 {"writes": [{"cls": "Order", "id": "o1",
+                              "fields": {"discount": float("nan")}}]},
+                 {"classes": {"Order": "read_write"}},
+                 {"Order": {"discount": {"type": float, "min": 0,
+                                         "max": 100}}},
+                 DictCommitter({})),
+             "not a finite number")
+
     return results
 
 

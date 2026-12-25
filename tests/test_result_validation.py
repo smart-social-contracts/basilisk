@@ -392,3 +392,96 @@ def test_passes_are_sequential_schema_before_scope():
     with pytest.raises(ResultRejected) as ei:
         validate_result(result, _capability(), SCHEMAS)
     assert "unknown class 'Nonexistent'" in str(ei.value)
+
+
+# --- numbers that are not finite fail a field's limits ----------------------
+
+_FLOAT_SCHEMAS = {
+    "Order": {
+        "discount": {"type": (int, float), "min": 0, "max": 100},
+        "rate": {"type": float, "min": 0},
+        "ceiling": {"type": float, "max": 10},
+    },
+}
+
+
+@pytest.mark.parametrize("field, value", [
+    ("discount", float("nan")),
+    ("discount", float("inf")),
+    ("rate", float("nan")),
+    ("rate", float("inf")),
+    ("ceiling", float("nan")),
+    ("ceiling", float("-inf")),
+])
+def test_non_finite_number_fails_the_limits(field, value):
+    store = _fresh_store()
+    result = {"writes": [
+        {"cls": "Order", "id": "o1", "fields": {field: value}},
+    ]}
+    with pytest.raises(ResultRejected) as ei:
+        commit_result(result, _capability(), _FLOAT_SCHEMAS,
+                      DictCommitter(store))
+    assert f"field '{field}'" in str(ei.value)
+    assert "finite" in str(ei.value)
+    assert "nan" not in str(ei.value) and "inf" not in str(ei.value)
+    assert store == _fresh_store()
+
+
+def test_finite_float_within_limits_commits():
+    store = _fresh_store()
+    result = {"writes": [
+        {"cls": "Order", "id": "o1",
+         "fields": {"discount": 12.5, "rate": 0.0, "ceiling": -3.0}},
+    ]}
+    assert commit_result(result, _capability(), _FLOAT_SCHEMAS,
+                         DictCommitter(store)) == 1
+
+
+# --- rules apply to every write, however they are given ---------------------
+
+
+def _rejects_void(write, all_writes):
+    return write["fields"].get("status") != "void"
+
+
+def _two_writes():
+    return {"writes": [
+        {"cls": "Order", "id": "o1", "fields": {"amount": 1}},
+        {"cls": "Order", "id": "o1", "fields": {"amount": 2,
+                                                "status": "void"}},
+    ]}
+
+
+@pytest.mark.parametrize("rules", [
+    lambda: (rule for rule in [_rejects_void]),
+    lambda: iter([_rejects_void]),
+    lambda: map(lambda rule: rule, [_rejects_void]),
+    lambda: {"Order": (rule for rule in [_rejects_void])},
+])
+def test_one_shot_rules_still_check_every_write(rules):
+    store = _fresh_store()
+    with pytest.raises(ResultRejected) as ei:
+        commit_result(_two_writes(), _capability(), SCHEMAS,
+                      DictCommitter(store), rules=rules())
+    assert "rule '_rejects_void'" in str(ei.value)
+    assert store == _fresh_store()
+
+
+# --- a spent sandbox is BudgetExceeded host-side ----------------------------
+
+
+@pytest.mark.parametrize("text", [
+    "sandboxed call raised: BudgetExceeded: instruction budget (50) "
+    "exhausted",
+    "sandboxed code raised: RuntimeError: instruction budget (50) "
+    "exhausted; sandbox terminated after grace period",
+])
+def test_budget_text_maps_to_budget_exceeded(text):
+    with pytest.raises(sandbox.BudgetExceeded):
+        sandbox._reraise_budget(RuntimeError(text))
+
+
+def test_other_errors_stay_runtime_errors():
+    with pytest.raises(RuntimeError) as ei:
+        sandbox._reraise_budget(RuntimeError("sandboxed call raised: x"))
+    assert not isinstance(ei.value, sandbox.BudgetExceeded)

@@ -172,6 +172,7 @@ def test_sandbox_hardening(canister):
         "PASS teardown is metered and cannot call the host",
         "PASS a spent sandbox is reported as spent",
         "PASS a sandbox holds no more than its memory cap",
+        "PASS a NaN fails a field's limits",
     ):
         assert needle in raw, f"missing/failed: {raw}"
 

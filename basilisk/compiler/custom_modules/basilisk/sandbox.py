@@ -149,10 +149,13 @@ def build_capability(manifest, caller_permissions, context_id=""):
 
 
 def _reraise_budget(exc):
-    """Map the text-only crossing of the sandbox's BudgetExceeded onto the
-    host-side class; re-raise anything else unchanged."""
-    if "BudgetExceeded" in str(exc):
-        raise BudgetExceeded(str(exc)) from None
+    """Map the text-only crossing of a spent budget onto the host-side
+    class; re-raise anything else unchanged. A spent sandbox always reports
+    "instruction budget (N) exhausted", also when the meter ended it after
+    the grace period, with RuntimeError rather than BudgetExceeded."""
+    text = str(exc)
+    if "instruction budget (" in text and ") exhausted" in text:
+        raise BudgetExceeded(text) from None
     raise exc
 
 
@@ -357,6 +360,15 @@ def _pass1_schema(writes, schemas):
                 )
 
 
+_INFINITY = float("inf")
+
+
+def _is_finite(value):
+    """False for a float NaN or infinity: NaN compares False with any bound,
+    and an infinity passes a bound on its other side."""
+    return type(value) is not float or -_INFINITY < value < _INFINITY
+
+
 def _pass2_authorization(writes, capability, schemas, rules):
     """Pass 2 — write-scope, declared constraints, and write-time rules,
     over EVERY write."""
@@ -384,6 +396,11 @@ def _pass2_authorization(writes, capability, schemas, rules):
                     f"value (enum)"
                 )
             lo, hi = spec.get("min"), spec.get("max")
+            if (lo is not None or hi is not None) and not _is_finite(value):
+                raise ResultRejected(
+                    f"field '{name}' for class '{cls}' is not a finite "
+                    f"number (it has declared limits)"
+                )
             if lo is not None and value < lo:
                 raise ResultRejected(
                     f"field '{name}' for class '{cls}' is below the "
@@ -411,7 +428,16 @@ def _run_rules(writes, rules):
     value; a falsy return or any raised exception rejects the whole result.
     Rule exceptions are converted to :class:`ResultRejected` with the rule's
     name only (never the exception's message, which could carry a value).
+
+    The rules are read once, up front, so a one-shot iterable (a generator,
+    ``map``, ``filter``) applies to every write, not to the first only.
     """
+    if rules is None:
+        return
+    if isinstance(rules, dict):
+        rules = {cls: list(class_rules) for cls, class_rules in rules.items()}
+    else:
+        rules = list(rules)
     if not rules:
         return
 
