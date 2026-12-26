@@ -1,5 +1,7 @@
 # Basilisk Agent Interface
 
+- **Size:** max 648 files and 47,837 lines of code in the whole repo. Files are all files in git. Lines are code and tests, without blank lines, comments, lockfiles and generated files.
+
 Basilisk canisters expose two standardized endpoints for AI agents.
 
 ## `__browse__` — Read-only data access (query, controller-only, free, instant)
