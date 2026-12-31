@@ -1,4 +1,4 @@
-from basilisk import Opt, query, Record, Vec
+from basilisk import nat, Opt, query, Record, Vec
 
 
 class Element(Record):
@@ -31,3 +31,24 @@ def get_head_with_elements() -> Opt[Head]:
 @query
 def get_element(element: Opt[Opt[Element]]) -> Opt[Opt[Element]]:
     return element
+
+
+class Tree(Record):
+    size: nat
+    label: Opt[str]
+    branches: Vec["Tree"]
+
+
+@query
+def describe_tree(tree: Tree, depth: int, unit: Opt[str]) -> str:
+    return f"{tree['size']} {tree['label']} {len(tree['branches'])} {depth} {unit}"
+
+
+@query
+def page_size(limit: nat = 10) -> nat:
+    return limit
+
+
+@query
+def type_name(value) -> str:
+    return type(value).__name__

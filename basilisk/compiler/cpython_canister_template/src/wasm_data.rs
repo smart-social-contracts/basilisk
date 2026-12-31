@@ -7,6 +7,10 @@
 //! This module provides placeholder functions that the wasm manipulator
 //! replaces with actual data segment initialization code.
 
+use candid::types::{Type, TypeEnv, TypeInner};
+use candid_parser::types::{Dec, IDLType};
+use candid_parser::typing::{check_type, Env};
+use candid_parser::{Error, IDLProg};
 use std::collections::HashMap;
 
 /// Top-level metadata JSON structure injected by the wasm manipulator.
@@ -41,6 +45,12 @@ pub struct MethodInfo {
 pub struct ParamInfo {
     pub name: String,
     pub candid_type: String,
+    #[serde(default)]
+    pub untyped: bool, // The Python annotation has no Candid equivalent: accept any value
+    #[serde(default)]
+    pub has_default: bool, // The caller may leave this argument out
+    #[serde(skip)]
+    pub expected: Option<Result<(TypeEnv, Type), String>>,
 }
 
 /// Global storage for method metadata (populated at init).
@@ -75,6 +85,49 @@ pub fn get_python_code() -> String {
     })
 }
 
+fn resolve_param_types(metadata: &mut Metadata) {
+    let mut env = TypeEnv::new();
+    let definitions: Vec<(&String, IDLType)> = metadata
+        .type_defs
+        .iter()
+        .filter_map(|(name, text)| Some((name, parse_type(text).ok()?)))
+        .collect();
+    // Definitions may refer to each other in any order, so every name must exist first
+    for (name, _) in &definitions {
+        env.0.insert(name.to_string(), TypeInner::Reserved.into());
+    }
+    for (name, definition) in &definitions {
+        match check_type(&Env { te: &mut env, pre: true }, definition) {
+            Ok(ty) => env.0.insert(name.to_string(), ty),
+            Err(_) => env.0.remove(*name),
+        };
+    }
+
+    let methods = metadata.methods.iter_mut().chain(metadata.lifecycle.values_mut());
+    for param in methods.flat_map(|m| m.params.iter_mut()).filter(|p| !p.untyped) {
+        param.expected = Some(
+            resolve_declared_type(&mut env, &param.candid_type).map_err(|e| e.to_string()),
+        );
+    }
+}
+
+/// Uses the parser of whole .did files: the one for single types would add 70 KB to the template.
+fn parse_type(text: &str) -> candid_parser::Result<IDLType> {
+    let program: IDLProg = format!("type t = {};", text).parse()?;
+    match program.decs.into_iter().next() {
+        Some(Dec::TypD(definition)) => Ok(definition.typ),
+        _ => Err(Error::msg("not a type")),
+    }
+}
+
+fn resolve_declared_type(env: &mut TypeEnv, text: &str) -> candid_parser::Result<(TypeEnv, Type)> {
+    let text = if text.is_empty() { "null" } else { text };
+    let ty = check_type(&Env { te: env, pre: true }, &parse_type(text)?)?;
+    let names = candid_parser::bindings::analysis::chase_actor(env, &ty)?;
+    let used = names.iter().map(|name| (name.to_string(), env.0[*name].clone())).collect();
+    Ok((TypeEnv(used), ty))
+}
+
 /// Read the method metadata JSON from the passive data segment.
 /// Returns (methods, type_defs, lifecycle).
 pub fn get_method_metadata() -> (Vec<MethodInfo>, HashMap<String, String>, HashMap<String, MethodInfo>) {
@@ -89,7 +142,8 @@ pub fn get_method_metadata() -> (Vec<MethodInfo>, HashMap<String, String>, HashM
     });
 
     // Try new format first (wrapped object with methods + type_defs + lifecycle)
-    if let Ok(metadata) = serde_json::from_str::<Metadata>(&json_str) {
+    if let Ok(mut metadata) = serde_json::from_str::<Metadata>(&json_str) {
+        resolve_param_types(&mut metadata);
         return (metadata.methods, metadata.type_defs, metadata.lifecycle);
     }
 
@@ -97,5 +151,7 @@ pub fn get_method_metadata() -> (Vec<MethodInfo>, HashMap<String, String>, HashM
     let methods: Vec<MethodInfo> = serde_json::from_str(&json_str).unwrap_or_else(|e| {
         ic_cdk::trap(&format!("Invalid method metadata JSON: {}", e));
     });
-    (methods, HashMap::new(), HashMap::new())
+    let mut metadata = Metadata { methods, type_defs: HashMap::new(), lifecycle: HashMap::new() };
+    resolve_param_types(&mut metadata);
+    (metadata.methods, metadata.type_defs, metadata.lifecycle)
 }
