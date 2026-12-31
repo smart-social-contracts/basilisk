@@ -10,6 +10,8 @@ as it is. GitHub is faked; the signed files are the real ones of v0.17.0
 import hashlib
 import io
 import os
+import pathlib
+import re
 import shutil
 import subprocess
 import urllib.error
@@ -26,6 +28,7 @@ RELEASES = "https://github.com/smart-social-contracts/basilisk/releases/download
 V0_17_0 = f"{RELEASES}/v0.17.0"
 ROLLING = f"{RELEASES}/cpython-wasm-3.13.0-ic1"
 TEMPLATE = "cpython_canister_template.wasm"
+WORKFLOWS = pathlib.Path(__file__).parent.parent / ".github" / "workflows"
 
 needs_gpg = pytest.mark.skipif(shutil.which("gpg") is None, reason="gpg is not installed")
 
@@ -377,6 +380,12 @@ def test_an_explicit_template_that_does_not_exist_stops_the_build(monkeypatch, t
     monkeypatch.setenv("BASILISK_TEMPLATE_WASM", str(tmp_path / "missing.wasm"))
     with pytest.raises(SystemExit):
         build.find_template_wasm({"global_basilisk_version_dir": str(tmp_path)})
+
+
+def test_the_upload_to_pypi_runs_in_its_environment():
+    text = (WORKFLOWS / "release-verify.yml").read_text()
+    pypi = re.search(r"^  pypi:\n(    .*\n|\n)+", text, re.M).group()
+    assert "\n    environment: pypi\n" in pypi and "id-token: write" in pypi
 
 
 def data_of(path):
