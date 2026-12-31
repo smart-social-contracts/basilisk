@@ -402,7 +402,7 @@ def _get_canister_id(example_dir, canister_name):
 # Canister call helpers
 # ---------------------------------------------------------------------------
 
-def call_canister(canister_id, method, args=None, *, example_dir=None, update=False):
+def call_canister(canister_id, method, args=None, *, example_dir=None, update=False, args_format="candid"):
     """Call a canister method via icp-cli and return the parsed result.
 
     Runs from the fixture directory so the project-local network is used.
@@ -410,7 +410,7 @@ def call_canister(canister_id, method, args=None, *, example_dir=None, update=Fa
     """
     info = _CANDID_MAP.get(canister_id)
     target = info["name"] if info else canister_id
-    cmd = ["icp", "canister", "call", target, method, args or "()"]
+    cmd = ["icp", "canister", "call", target, method, args or "()", "--args-format", args_format]
 
     cwd = (info["example_dir"] if info else None) or example_dir or EXAMPLES_DIR
     result = subprocess.run(
@@ -429,11 +429,11 @@ def call_canister(canister_id, method, args=None, *, example_dir=None, update=Fa
     return result.stdout.strip()
 
 
-def call_canister_expect_trap(canister_id, method, args=None, *, example_dir=None):
+def call_canister_expect_trap(canister_id, method, args=None, *, example_dir=None, args_format="candid"):
     """Call a canister method expecting it to trap. Returns the error message."""
     info = _CANDID_MAP.get(canister_id)
     target = info["name"] if info else canister_id
-    cmd = ["icp", "canister", "call", target, method, args or "()"]
+    cmd = ["icp", "canister", "call", target, method, args or "()", "--args-format", args_format]
 
     cwd = (info["example_dir"] if info else None) or example_dir or EXAMPLES_DIR
     result = subprocess.run(

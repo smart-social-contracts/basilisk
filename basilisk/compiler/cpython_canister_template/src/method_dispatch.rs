@@ -3,7 +3,7 @@
 //! Instead of generating typed Rust functions per canister method,
 //! this module provides a single generic dispatcher that:
 //! 1. Reads raw Candid bytes from the IC message
-//! 2. Decodes them dynamically using candid::IDLArgs
+//! 2. Decodes them dynamically as the declared types
 //! 3. Converts IDLValue arguments to Python objects
 //! 4. Calls the named Python function
 //! 5. Converts the Python return value back to an IDLValue
@@ -48,7 +48,7 @@ pub fn call_lifecycle_hook(hook_name: &str) {
     // Decode init args if the hook takes parameters (e.g. @init with args)
     let args = if !hook_info.params.is_empty() {
         let arg_bytes = ic_cdk::api::call::arg_data_raw();
-        decode_candid_args_to_python(&arg_bytes, &hook_info.params)
+        decode_candid_args_to_python(&arg_bytes, hook_info)
     } else {
         Vec::new()
     };
@@ -228,7 +228,7 @@ pub fn execute_canister_method(method_index: i32, _is_update: bool) {
         // No arguments expected — common case for simple queries
         Vec::new()
     } else {
-        decode_candid_args_to_python(&arg_bytes, &method_info.params)
+        decode_candid_args_to_python(&arg_bytes, method_info)
     };
 
     // Call the Python function
@@ -635,14 +635,14 @@ fn ensure_cpython_initialized() {
     );
 }
 
-/// Decode raw Candid bytes into Python objects using dynamic IDLArgs.
-/// Uses parameter type info from method metadata to resolve record field hashes
-/// back to their original names via TYPE_DEFS.
+/// Decode raw Candid bytes into Python objects, each as the type its parameter declares.
+/// Candid's subtyping rules decide which values fit; any other value is refused.
+/// Record field hashes are resolved back to their original names via TYPE_DEFS.
 fn decode_candid_args_to_python(
     arg_bytes: &[u8],
-    params: &[crate::wasm_data::ParamInfo],
+    method: &MethodInfo,
 ) -> Vec<basilisk_cpython::PyObjectRef> {
-    let idl_args = candid::IDLArgs::from_bytes(arg_bytes).unwrap_or_else(|e| {
+    let mut decoder = candid::de::IDLDeserialize::new(arg_bytes).unwrap_or_else(|e| {
         ic_cdk::trap(&format!("Failed to decode Candid args: {}", e));
     });
 
@@ -650,25 +650,35 @@ fn decode_candid_args_to_python(
     let empty_map = HashMap::new();
     let type_defs = type_defs.unwrap_or(&empty_map);
 
-    idl_args
-        .args
-        .into_iter()
-        .enumerate()
-        .map(|(i, idl_value)| {
-            let expected_type = params.get(i).map(|p| p.candid_type.as_str());
-            idl_value_to_python_typed(&idl_value, expected_type, type_defs)
-                .unwrap_or_else(|e| {
-                    let param_name = params
-                        .get(i)
-                        .map(|p| p.name.as_str())
-                        .unwrap_or("unknown");
-                    ic_cdk::trap(&format!(
-                        "Failed to convert arg '{}' to Python: {}",
-                        param_name, e
-                    ));
-                })
-        })
-        .collect()
+    let mut args = Vec::with_capacity(method.params.len());
+    for param in &method.params {
+        if decoder.is_done() && (param.has_default || param.untyped) {
+            break; // Python fills in the default, or reports the missing argument
+        }
+        let value = match &param.expected {
+            Some(Ok((env, ty))) => decoder.get_value_with_type(env, ty).map_err(|e| format!("{:#}", e)),
+            Some(Err(e)) => Err(e.clone()),
+            None => decoder.get_value::<candid::IDLValue>().map_err(|e| format!("{:#}", e)),
+        }
+        .unwrap_or_else(|e| {
+            ic_cdk::trap(&format!(
+                "Argument '{}' of '{}' must be {}: {}",
+                param.name, method.name, param.candid_type, e
+            ));
+        });
+        let py_value = idl_value_to_python_typed(&value, Some(&param.candid_type), type_defs)
+            .unwrap_or_else(|e| {
+                ic_cdk::trap(&format!(
+                    "Failed to convert arg '{}' to Python: {}",
+                    param.name, e
+                ));
+            });
+        args.push(py_value);
+    }
+    decoder.done().unwrap_or_else(|e| {
+        ic_cdk::trap(&format!("Failed to decode Candid args: {}", e));
+    });
+    args
 }
 
 /// Convert a candid::IDLValue to a Python object (convenience wrapper without type info).
@@ -696,7 +706,7 @@ fn idl_value_to_python_typed(
     let resolved = expected_type.map(|t| resolve_type(t, type_defs));
 
     match value {
-        IDLValue::Null => Ok(basilisk_cpython::PyObjectRef::none()),
+        IDLValue::Null | IDLValue::Reserved => Ok(basilisk_cpython::PyObjectRef::none()),
         IDLValue::Bool(b) => Ok(basilisk_cpython::PyObjectRef::from_bool(*b)),
         IDLValue::Text(s) => basilisk_cpython::PyObjectRef::from_str(s)
             .map_err(|e| e.to_rust_err_string()),

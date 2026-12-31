@@ -1,7 +1,7 @@
 """Integration tests for tests/fixtures/primitive_types — all Candid primitive types."""
 
 import pytest
-from .conftest import deploy_example, call_canister, parse_candid_text, EXAMPLES_DIR
+from .conftest import deploy_example, call_canister, call_canister_expect_trap, parse_candid_text, EXAMPLES_DIR
 import os
 import math
 
@@ -132,3 +132,16 @@ def test_get_null(canister):
 def test_get_reserved(canister):
     raw = call_canister(canister, "get_reserved", example_dir=EXAMPLE_DIR)
     assert "null" in raw or raw.strip() == "(null)"
+
+
+def test_a_nat_is_an_int(canister):
+    assert parse_candid_text(call_canister(canister, "print_int", "4449444c00017d05", args_format="hex")) == 5
+
+
+@pytest.mark.parametrize("method, args", [
+    ("print_nat", "4449444c00017c7f"),   # (-1 : int)
+    ("print_nat8", "4449444c00017a0500"),  # (5 : nat16)
+    ("print_principal", "4449444c0001710161"),  # ("a")
+])
+def test_a_value_of_another_type_is_refused(canister, method, args):
+    assert f"of '{method}' must be" in call_canister_expect_trap(canister, method, args, args_format="hex")

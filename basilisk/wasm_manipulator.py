@@ -21,6 +21,7 @@ Wasm binary format reference: https://webassembly.github.io/spec/core/binary/
 """
 
 import json
+import re
 import struct
 import os
 from typing import List, Dict, Tuple, Optional
@@ -703,13 +704,14 @@ def _quote_field(name: str) -> str:
     return f'"{name}"' if name in _CANDID_RESERVED else name
 
 
-def _build_type_registry(tree) -> Tuple[Dict[str, str], Dict[str, str]]:
+def _build_type_registry(tree) -> Tuple[Dict[str, str], Dict[str, str], set]:
     """
     Walk the AST to find Record, Variant, and Tuple type definitions.
     Returns a tuple of:
       - type_names: dict mapping class/alias name -> Candid type name (same name, used for references)
       - type_defs:  dict mapping class/alias name -> Candid type definition string
                     e.g. "record { name : text; age : nat32 }"
+      - untyped:    names of the types with a part that Candid cannot express
 
     Handles:
       - class Foo(Record): name: str; age: nat32
@@ -724,6 +726,7 @@ def _build_type_registry(tree) -> Tuple[Dict[str, str], Dict[str, str]]:
     known_types: set = set()
     # Track resolution in progress (to detect cycles)
     resolving: set = set()
+    untyped: set = set()
 
     # Pass 1: collect raw class/alias definitions
     raw_records: Dict[str, list] = {}     # name -> [(field_name, annotation_node), ...]
@@ -925,6 +928,7 @@ def _build_type_registry(tree) -> Tuple[Dict[str, str], Dict[str, str]]:
                         ct = resolve_annotation(elem)
                         field_strs.append(f"{i} : {ct}")
                     return "record { " + "; ".join(field_strs) + " }"
+        untyped.update(resolving)
         return "text"  # fallback
 
     def resolve_name(name: str) -> str:
@@ -937,6 +941,7 @@ def _build_type_registry(tree) -> Tuple[Dict[str, str], Dict[str, str]]:
             # Ensure the type definition is resolved
             ensure_type_resolved(name)
             return name  # Reference by name
+        untyped.update(resolving)
         return "text"  # unknown type fallback
 
     def ensure_type_resolved(name: str):
@@ -1104,7 +1109,7 @@ def _build_type_registry(tree) -> Tuple[Dict[str, str], Dict[str, str]]:
     for name in list(raw_records.keys()) + list(raw_variants.keys()) + list(raw_tuples.keys()) + list(raw_funcs.keys()) + list(raw_services.keys()) + list(raw_aliases.keys()):
         ensure_type_resolved(name)
 
-    return dict.fromkeys(known_types, ""), type_defs
+    return dict.fromkeys(known_types, ""), type_defs, untyped
 
 
 def _extract_subscript_elements(slice_node) -> list:
@@ -1114,6 +1119,19 @@ def _extract_subscript_elements(slice_node) -> list:
         return list(slice_node.elts)
     # Single element: Tuple[str]
     return [slice_node]
+
+
+def _mentions(candid_type: str, names: set, type_defs: Dict[str, str]) -> bool:
+    """Whether a Candid type refers to one of `names`, also through other named types."""
+    seen, pending = set(), [candid_type]
+    while pending:
+        not_a_label = r'(?<![{;] )(?<![{;] ")\b\w+'
+        words = set(re.findall(not_a_label, pending.pop())) - seen
+        if words & names:
+            return True
+        seen |= words
+        pending += [type_defs[word] for word in words if word in type_defs]
+    return False
 
 
 def extract_methods_from_python(python_source: str) -> List[Dict]:
@@ -1145,15 +1163,22 @@ def extract_methods_from_python(python_source: str) -> List[Dict]:
     lifecycle = {}
 
     # Build type registry from class definitions
-    known_types, type_defs = _build_type_registry(tree)
+    known_types, type_defs, untyped_types = _build_type_registry(tree)
 
     # NOTE: builtin basilisk types are now injected inside _build_type_registry
     # (before the resolution pass) so that imported types resolve correctly.
 
+    # Filled when an annotation is missing or has no Candid equivalent
+    substitutes = []
+
+    def substitute(candid_type: str) -> str:
+        substitutes.append(candid_type)
+        return candid_type
+
     def get_candid_type(annotation) -> str:
         """Convert a Python type annotation to a Candid type string."""
         if annotation is None:
-            return "null"
+            return substitute("null")
         if isinstance(annotation, ast.Constant):
             if annotation.value is None:
                 return "null"
@@ -1164,17 +1189,19 @@ def extract_methods_from_python(python_source: str) -> List[Dict]:
                     return _PRIMITIVE_TYPE_MAP[name]
                 if name in known_types:
                     return name
-                return "text"
-            return "null"
+                return substitute("text")
+            return substitute("null")
         if isinstance(annotation, ast.Name):
             name = annotation.id
             if name in _PRIMITIVE_TYPE_MAP:
                 return _PRIMITIVE_TYPE_MAP[name]
             if name in known_types:
                 return name
-            return "text"
+            return substitute("text")
         if isinstance(annotation, ast.Attribute):
-            return _PRIMITIVE_TYPE_MAP.get(annotation.attr, "text")
+            if annotation.attr in _PRIMITIVE_TYPE_MAP:
+                return _PRIMITIVE_TYPE_MAP[annotation.attr]
+            return substitute("text")
         if isinstance(annotation, ast.Subscript):
             if isinstance(annotation.value, ast.Name):
                 outer = annotation.value.id
@@ -1200,7 +1227,7 @@ def extract_methods_from_python(python_source: str) -> List[Dict]:
                         ct = get_candid_type(elem)
                         field_strs.append(f"{i} : {ct}")
                     return "record { " + "; ".join(field_strs) + " }"
-        return "text"  # fallback
+        return substitute("text")  # fallback
 
     for node in ast.walk(tree):
         if not isinstance(node, ast.FunctionDef):
@@ -1236,12 +1263,19 @@ def extract_methods_from_python(python_source: str) -> List[Dict]:
             continue
 
         params = []
-        for arg in node.args.args:
+        first_default = len(node.args.args) - len(node.args.defaults)
+        for index, arg in enumerate(node.args.args):
             param_name = arg.arg
             if param_name == "self":
                 continue
+            substitutes.clear()
             candid_type = get_candid_type(arg.annotation)
-            params.append({"name": param_name, "candid_type": candid_type})
+            param = {"name": param_name, "candid_type": candid_type}
+            if substitutes or _mentions(candid_type, untyped_types, type_defs):
+                param["untyped"] = True
+            if index >= first_default:
+                param["has_default"] = True
+            params.append(param)
 
         # Check for Manual[T], Async[T] return types, and yield in body
         manual_reply = False

@@ -129,6 +129,7 @@ def build_with_template(
         entry_raw = "\n".join(entry_dir_sources)
         entry_methods, entry_type_defs, entry_lifecycle = extract_methods_from_python(entry_raw)
         entry_method_names = {m["name"] for m in entry_methods}
+        entry_params = {m["name"]: m["params"] for m in reversed(entry_methods)}
         entry_lifecycle_keys = set(entry_lifecycle.keys())
 
         # Find the src/ root for the full tree extraction
@@ -164,12 +165,21 @@ def build_with_template(
             if m["name"] in entry_method_names and m["name"] not in seen_names:
                 methods.append(m)
                 seen_names.add(m["name"])
+                # The entry dir's type definitions win (below), so its marks do too
+                for param, entry_param in zip(m["params"], entry_params[m["name"]]):
+                    if param["candid_type"] == entry_param["candid_type"]:
+                        param["untyped"] = entry_param.get("untyped", False)
         lifecycle = {k: entry_lifecycle[k] for k in entry_lifecycle_keys}
         # Override type_defs with entry-dir types to avoid name collisions
         # (e.g. StatusRecord defined differently in multiple canisters)
         type_defs.update(entry_type_defs)
     else:
         methods, type_defs, lifecycle = extract_methods_from_python(python_source)
+    for m in methods + list(lifecycle.values()):
+        for param in m["params"]:
+            if param.get("untyped"):
+                print(f"⚠️  Basilisk: '{param['name']}' of {m['name']}() accepts any type: "
+                      "its annotation is missing or has no Candid equivalent")
     if verbose:
         print(f"Extracted {len(methods)} canister methods from Python source")
         for m in methods:
