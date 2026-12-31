@@ -12,6 +12,9 @@ on:
       - "basilisk/**"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   test-recipe:
     runs-on: ubuntu-latest

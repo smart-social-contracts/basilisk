@@ -388,6 +388,16 @@ def test_the_upload_to_pypi_runs_in_its_environment():
     assert "\n    environment: pypi\n" in pypi and "id-token: write" in pypi
 
 
+@pytest.mark.parametrize("workflow", sorted(path.name for path in WORKFLOWS.glob("*.yml")))
+def test_a_workflow_states_its_permissions_and_fixes_its_tools(workflow):
+    text = (WORKFLOWS / workflow).read_text()
+    assert re.search(r"^ *permissions:", text, re.M)
+    assert "releases/latest/" not in text
+    assert len(re.findall(r"https://\S+-installer\.sh$", text, re.M)) == text.count('-installer.sh" | sha256sum --strict -c -')
+    for action in re.findall(r"uses: +([^\s]+)", text):
+        assert action.startswith(("./", "actions/")) or re.search(r"@[0-9a-f]{40}$", action), action
+
+
 def data_of(path):
     with open(path, "rb") as f:
         return f.read()
