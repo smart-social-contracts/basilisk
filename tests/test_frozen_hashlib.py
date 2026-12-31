@@ -254,3 +254,68 @@ class TestWhatTheNativeFunctionServes:
     def test_a_sandbox_without_sha256_is_the_pure_code_too(self, monkeypatch):
         module = build_hashlib(monkeypatch, types.ModuleType("_basilisk_sandbox"))
         assert type(module.sha256()).__name__ == "_Sha256"
+
+
+class FakeIC(types.ModuleType):
+    now = 1
+
+    def time(self):
+        return self.now
+
+    def caller(self):
+        return "aaaaa-aa"
+
+
+class TestUrandom:
+    """`os.urandom` and `secrets`, which take SHA-256 from here and the seed from the template."""
+
+    @pytest.fixture
+    def ic(self, monkeypatch):
+        ic = FakeIC("_basilisk_ic")
+        monkeypatch.setitem(sys.modules, "_basilisk_ic", ic)
+        return ic
+
+    @staticmethod
+    def build(monkeypatch):
+        """The preamble's (os, secrets), without leaving them in sys.modules."""
+        with open(PREAMBLE) as f:
+            tree = ast.parse(f.read())
+        memfs = next(n for n in tree.body if getattr(n, "name", "") == "_install_memfs")
+        register = [next(n for n in body if getattr(n, "name", "") == name)
+                    for body, name in ((memfs.body, "_register_os"), (tree.body, "_register_secrets"))]
+        helpers = (n.id for n in ast.walk(memfs) if isinstance(n, ast.Name) and n.id.startswith("_"))
+        namespace = {**dict.fromkeys(helpers), "_sys": sys}
+        exec(compile(ast.Module(register, []), PREAMBLE, "exec"), namespace)
+        with monkeypatch.context() as patch:
+            for name in ("os", "os.path", "secrets"):
+                patch.setitem(sys.modules, name, None)
+            module = namespace["_register_os"]()
+            namespace["_register_secrets"]()
+            return module, sys.modules["secrets"]
+
+    def test_it_raises_until_the_template_has_seeded_it(self, monkeypatch, ic):
+        module, secrets = self.build(monkeypatch)
+        for ask in (module.urandom, secrets.token_bytes, secrets.token_hex, secrets.token_urlsafe):
+            with pytest.raises(NotImplementedError, match="no randomness yet"):
+                ask(8)
+        module._seed_urandom(b"s" * 32)
+        assert len(secrets.token_bytes()) == 32 and len(secrets.token_hex(8)) == 16
+
+    def test_every_answer_is_new_and_as_long_as_asked(self, monkeypatch, ic):
+        module, _ = self.build(monkeypatch)
+        module._seed_urandom(b"s" * 32)
+        assert [len(module.urandom(n)) for n in (0, 1, 31, 32, 33, 100)] == [0, 1, 31, 32, 33, 100]
+        blocks = [module.urandom(64)[i:i + 32] for _ in range(50) for i in (0, 32)]
+        assert len(set(blocks)) == 100
+        with pytest.raises(ValueError, match="negative"):
+            module.urandom(-1)
+
+    def test_it_depends_on_the_seed_and_the_time(self, monkeypatch, ic):
+        def first(seed, now):
+            module, _ = self.build(monkeypatch)
+            module._seed_urandom(seed)
+            random.seed(1)
+            ic.now = now
+            return module.urandom(32)
+
+        assert len({first(seed, now) for seed in (b"a" * 32, b"b" * 32) for now in (1, 2)}) == 4

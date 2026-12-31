@@ -1086,7 +1086,31 @@ def _install_memfs():
         m.getpid = lambda: 1
         m.getenv = lambda key, default=None: None
         m.cpu_count = lambda: 1
-        m.urandom = lambda n: bytes(n)
+        _entropy = [None]
+
+        def _seed_urandom(seed):
+            """The template calls this with the IC's randomness (raw_rand)."""
+            _entropy[0] = bytes(seed)
+
+        def _urandom(size):
+            """Bytes from a SHA-256 generator that only the IC's randomness seeds."""
+            if _entropy[0] is None:
+                raise NotImplementedError(
+                    "os.urandom has no randomness yet: the IC delivers it shortly after "
+                    "each install and upgrade, so call it from a later message")
+            if size < 0:
+                raise ValueError("negative argument not allowed")
+            import _basilisk_ic
+            from hashlib import sha256
+            # A query keeps no changes: equal queries of a caller in one block get the same bytes.
+            context = f"{_basilisk_ic.time()} {_basilisk_ic.caller()}".encode()
+            key = sha256(b"key" + _entropy[0] + context).digest()
+            _entropy[0] = sha256(b"next" + _entropy[0]).digest()
+            blocks = [sha256(key + i.to_bytes(8, "big")).digest() for i in range((size + 31) // 32)]
+            return b"".join(blocks)[:size]
+
+        m._seed_urandom = _seed_urandom
+        m.urandom = _urandom
 
         def _listdir(path="."):
             path = _normpath(path)
@@ -4216,9 +4240,6 @@ def _register_os():
             _os.listdir = lambda p='/': []
         if not hasattr(_os, 'remove'):
             _os.remove = lambda p: None
-        if not hasattr(_os, 'urandom'):
-            import random as _rnd
-            _os.urandom = lambda n: bytes(_rnd.getrandbits(8) for _ in range(n))
 
         # Real makedirs using os.mkdir + os.path.exists
         if hasattr(_os, 'mkdir'):
@@ -4554,9 +4575,9 @@ del _register_math
 
 # --- frozen stdlib: secrets module ---
 def _register_secrets():
-    import random as _rnd
+    from os import urandom
     def token_bytes(nbytes=32):
-        return bytes(_rnd.getrandbits(8) for _ in range(nbytes))
+        return urandom(nbytes)
     def token_hex(nbytes=32):
         return token_bytes(nbytes).hex()
     def token_urlsafe(nbytes=32):

@@ -28,3 +28,13 @@ def test_random_number_is_different(canister):
     raw2 = call_canister(canister, "random_number", example_dir=EXAMPLE_DIR)
     # Extremely unlikely to be identical
     assert raw1 != raw2
+
+
+def test_urandom_raises_before_the_canister_has_randomness(canister):
+    assert "no randomness yet" in call_canister(canister, "at_install", example_dir=EXAMPLE_DIR)
+
+
+def test_urandom_and_secrets_are_never_the_same(canister):
+    raw = [call_canister(canister, "random_bytes", example_dir=EXAMPLE_DIR) for _ in range(2)]
+    found = re.findall(r"[0-9a-f]{64}", " ".join(raw))
+    assert len(set(found)) == 4

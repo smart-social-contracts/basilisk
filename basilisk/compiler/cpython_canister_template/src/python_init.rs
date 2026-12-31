@@ -164,7 +164,7 @@ pub fn cpython_full_init(python_code: &str) {
         crate::CPYTHON_INIT_DONE = true;
     }
 
-    // Seed random from IC randomness (async, runs after init completes)
+    // Seed os.urandom and random from IC randomness (async, runs after init completes)
     ic_cdk_timers::set_timer(std::time::Duration::from_secs(0), || {
         ic_cdk::spawn(async move {
             let result: ic_cdk::api::call::CallResult<(Vec<u8>,)> =
@@ -174,7 +174,8 @@ pub fn cpython_full_init(python_code: &str) {
                     let interpreter = unsafe { crate::INTERPRETER_OPTION.as_mut() }
                         .expect("SystemError: missing python interpreter");
                     let seed_code = format!(
-                        "import random; random.seed(int.from_bytes(bytes([{}]), 'big'))",
+                        "import os, random; os._seed_urandom(bytes([{}])); \
+                         random.seed(int.from_bytes(os.urandom(32), 'big'))",
                         randomness
                             .iter()
                             .map(|b| b.to_string())
