@@ -78,6 +78,52 @@ Alternatively, you can install Basilisk directly: `pip install ic-basilisk`
 └─────────────────────────────────────────────────────────┘
 ```
 
+## Who May Call an Update
+
+Every update costs the canister cycles, whoever sends it. So `@update` says who may call, how large the message may be and what it may cost. A message that is refused before it is accepted costs nothing.
+
+```python
+from basilisk import ic, limits, text, update
+
+limits(tc_strangers_per_day=0.2)
+
+def is_member():
+    return str(ic.caller()) in members
+
+def is_invited(code):
+    return code in invite_codes
+
+@update                                                 # controllers only
+def add_member(principal: text) -> text: ...
+
+@update(allow=is_member, tc_per_caller_per_day=0.05)    # members, each up to 0.05 T cycles a day
+def post(message: text) -> text: ...
+
+@update(allow=is_invited, max_bytes=200)                # whoever sends a right code
+def join(code: text, name: text) -> text: ...
+
+@update(strangers=True)                                 # everybody, under one shared limit
+def ask(question: text) -> text: ...
+```
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `allow` | none | Function that says who may call. It reads `ic.caller()`, or the method's first arguments if it takes any. An error means no. |
+| `strangers` | `False` | Let in everybody else too, under the limit that all strangers share. |
+| `max_bytes` | 4,000 | Largest argument. |
+| `tc_per_caller_per_day` | none | What one allowed caller may spend a day, in trillions of cycles. |
+| `guard` | none | Runs in the method, after these checks. |
+
+`limits(tc_strangers_per_day=0.2, tc_strangers_per_hour=…)` sets the shared limit; an hour's share is a tenth of the day's unless you set it. Every amount can also be a function, read at each call.
+
+- Controllers may always call, without a limit. `@query(allow=…)` says who may send a query as an update; queries themselves stay open to everybody.
+- A call counts with its work, its bytes, its calls to other canisters and its timers. What a call that crashed cost is found in the balance and counts for the strangers.
+- Calls from other canisters are checked in the method only, so refusing them is not free.
+- Counts are kept in memory: an upgrade starts them again.
+- Your own `@inspect_message` runs after these checks and can only refuse more.
+
+**Upgrading from 0.17 or earlier:** a bare `@update` was open to everybody and is now for controllers only. Give each method that others call an `allow` or `strangers=True`, and `max_bytes` if it takes more than 4,000 bytes.
+
 ## Built-in AI/Agent Endpoints
 
 Basilisk can auto-inject standardized `__shell__` and `__browse__` endpoints into your canister at build time. Enable them with a single line:

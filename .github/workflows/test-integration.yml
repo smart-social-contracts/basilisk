@@ -143,7 +143,7 @@ jobs:
                     - name: "advanced"
                       tests: "tests/integration/test_stable_memory.py tests/integration/test_stable_structures.py tests/integration/test_all_stable_structures.py tests/integration/test_stdlib.py tests/integration/test_randomness.py tests/integration/test_rejections.py tests/integration/test_outgoing_http_requests.py tests/integration/test_init_and_post_upgrade_recovery.py tests/integration/test_file_store_limits.py"
                     - name: "multi-canister"
-                      tests: "tests/integration/test_cycles.py tests/integration/test_heartbeat.py tests/integration/test_management_canister.py tests/integration/test_notify_raw.py tests/integration/test_service.py"
+                      tests: "tests/integration/test_cycles.py tests/integration/test_heartbeat.py tests/integration/test_management_canister.py tests/integration/test_notify_raw.py tests/integration/test_service.py tests/integration/test_message_limits.py"
                     - name: "motoko"
                       tests: "tests/integration/test_motoko_calc.py tests/integration/test_motoko_counter.py tests/integration/test_motoko_echo.py tests/integration/test_motoko_factorial.py tests/integration/test_motoko_hello.py tests/integration/test_motoko_hello_world.py tests/integration/test_motoko_persistent_storage.py tests/integration/test_motoko_phone_book.py tests/integration/test_motoko_quicksort.py tests/integration/test_motoko_simple_todo.py tests/integration/test_motoko_superheroes.py tests/integration/test_motoko_whoami.py"
                     - name: "sandbox"

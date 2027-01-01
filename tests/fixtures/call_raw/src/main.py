@@ -17,7 +17,7 @@ class ExecuteCallRawResult(Variant, total=False):
     Err: str
 
 
-@update
+@update(strangers=True)
 def execute_call_raw(
     canister_id: Principal, method: str, candid_args: str, payment: nat64
 ) -> Async[ExecuteCallRawResult]:
@@ -39,7 +39,7 @@ class ExecuteCallRaw128Result(Variant, total=False):
     Err: str
 
 
-@update
+@update(strangers=True)
 def execute_call_raw128(
     canister_id: Principal, method: str, candid_args: str, payment: nat
 ) -> Async[ExecuteCallRaw128Result]:

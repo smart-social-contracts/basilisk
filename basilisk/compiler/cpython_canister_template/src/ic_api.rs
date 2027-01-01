@@ -3,6 +3,7 @@
 //! Each function is a CPython C-API method (PyCFunction) that wraps an IC system call.
 //! These are identical for every canister.
 
+use crate::message_limits;
 use basilisk_cpython::ffi;
 use basilisk_cpython::PyObjectRef;
 use slotmap::Key as _SlotMapKey;
@@ -938,6 +939,34 @@ unsafe fn resolve_timer_callback(callback: &PyObjectRef) -> String {
     gen_name
 }
 
+/// Runs a timer's callback; its cost is counted on the call that set the timer.
+fn run_timer(func_name: &str, parent: &PyObjectRef) {
+    let call = Some(message_limits::timer(parent));
+    unsafe { message_limits::CURRENT_CALL = call.clone() };
+    let interpreter = unsafe { crate::INTERPRETER_OPTION.as_mut() }
+        .expect("SystemError: missing python interpreter");
+    let py_func = interpreter.get_global(func_name)
+        .unwrap_or_else(|e| {
+            ic_cdk::trap(&format!("Timer callback '{}' not found: {}", func_name, e.to_rust_err_string()));
+        });
+    match py_func.call_no_args() {
+        // If the callback returns a generator, drive it async
+        Ok(result) if result.has_attr("send") => {
+            let cb_name = func_name.to_string();
+            ic_cdk::spawn(async move {
+                let _ = crate::drive_generator(result, &cb_name, None, call.clone()).await;
+                message_limits::charge(&call, 0);
+            });
+            return;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            ic_cdk::println!("Timer callback '{}' error: {}", func_name, e.to_rust_err_string());
+        }
+    }
+    message_limits::charge(&call, 0);
+}
+
 /// ic.set_timer(delay_secs, callback) -> timer_id
 unsafe extern "C" fn ic_set_timer(
     _self: *mut ffi::PyObject,
@@ -962,29 +991,8 @@ unsafe extern "C" fn ic_set_timer(
     let func_name = resolve_timer_callback(&callback);
 
     let delay = std::time::Duration::from_secs(delay_secs);
-    let timer_id = ic_cdk_timers::set_timer(delay, move || {
-        let interpreter = crate::INTERPRETER_OPTION.as_mut()
-            .expect("SystemError: missing python interpreter");
-        let py_func = interpreter.get_global(&func_name)
-            .unwrap_or_else(|e| {
-                ic_cdk::trap(&format!("Timer callback '{}' not found: {}", func_name, e.to_rust_err_string()));
-            });
-        let empty = basilisk_cpython::PyTuple::new(Vec::new()).unwrap();
-        match py_func.call(&empty.into_object(), None) {
-            Ok(result) => {
-                // If the callback returns a generator, drive it async
-                if result.has_attr("send") {
-                    let cb_name = func_name.clone();
-                    ic_cdk::spawn(async move {
-                        let _ = crate::drive_generator(result, &cb_name, None).await;
-                    });
-                }
-            }
-            Err(e) => {
-                ic_cdk::println!("Timer callback '{}' error: {}", func_name, e.to_rust_err_string());
-            }
-        }
-    });
+    let parent = message_limits::current();
+    let timer_id = ic_cdk_timers::set_timer(delay, move || run_timer(&func_name, &parent));
 
     // Return timer_id as int
     let id_val = timer_id.data().as_ffi() as u64;
@@ -1018,29 +1026,8 @@ unsafe extern "C" fn ic_set_timer_interval(
     let func_name = resolve_timer_callback(&callback);
 
     let interval = std::time::Duration::from_secs(interval_secs);
-    let timer_id = ic_cdk_timers::set_timer_interval(interval, move || {
-        let interpreter = crate::INTERPRETER_OPTION.as_mut()
-            .expect("SystemError: missing python interpreter");
-        let py_func = interpreter.get_global(&func_name)
-            .unwrap_or_else(|e| {
-                ic_cdk::trap(&format!("Timer callback '{}' not found: {}", func_name, e.to_rust_err_string()));
-            });
-        let empty = basilisk_cpython::PyTuple::new(Vec::new()).unwrap();
-        match py_func.call(&empty.into_object(), None) {
-            Ok(result) => {
-                // If the callback returns a generator, drive it async
-                if result.has_attr("send") {
-                    let cb_name = func_name.clone();
-                    ic_cdk::spawn(async move {
-                        let _ = crate::drive_generator(result, &cb_name, None).await;
-                    });
-                }
-            }
-            Err(e) => {
-                ic_cdk::println!("Timer callback '{}' error: {}", func_name, e.to_rust_err_string());
-            }
-        }
-    });
+    let parent = message_limits::current();
+    let timer_id = ic_cdk_timers::set_timer_interval(interval, move || run_timer(&func_name, &parent));
 
     let id_val = timer_id.data().as_ffi() as u64;
     match PyObjectRef::from_u64(id_val) {

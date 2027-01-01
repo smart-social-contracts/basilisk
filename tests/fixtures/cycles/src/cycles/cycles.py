@@ -1,10 +1,10 @@
 from basilisk import ic, nat, nat64, query, update
 
-@update
+@update(strangers=True)
 def receive_cycles() -> nat64:
     return ic.msg_cycles_accept(ic.msg_cycles_available() // 2)
 
-@update
+@update(strangers=True)
 def receive_cycles128() -> nat:
     return ic.msg_cycles_accept128(ic.msg_cycles_available128() // 2)
 

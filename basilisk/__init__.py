@@ -75,28 +75,7 @@ class GuardResult(Variant, total=False):
 GuardType = Callable[..., GuardResult]
 
 
-def query(
-    _func: Optional[Callable[..., Any]] = None, *, guard: Optional[GuardType] = None
-) -> Callable[..., Any]:
-    def decorator(func: Callable[..., Any]):
-        return func
-
-    if _func is None:
-        return decorator
-    else:
-        return decorator(_func)
-
-
-def update(
-    _func: Optional[Callable[..., Any]] = None, *, guard: Optional[GuardType] = None
-) -> Callable[..., Any]:
-    def decorator(func: Callable[..., Any]):
-        return func
-
-    if _func is None:
-        return decorator
-    else:
-        return decorator(_func)
+from .message_limits import composite_query, limits, query, update  # noqa: E402
 
 
 def canister(cls: T) -> T:

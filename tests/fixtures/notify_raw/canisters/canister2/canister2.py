@@ -3,7 +3,7 @@ from basilisk import query, update
 notified: bool = False
 
 # TODO remove the return type once no-return/void is possible, to match the Azle example
-@update
+@update(strangers=True)
 def receive_notification() -> bool:
     global notified
     notified = True

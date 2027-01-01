@@ -9,6 +9,7 @@
 //! 5. Converts the Python return value back to an IDLValue
 //! 6. Encodes and replies with raw Candid bytes
 
+use crate::message_limits;
 use crate::wasm_data::{MethodInfo, METHOD_METADATA, TYPE_DEFS, LIFECYCLE};
 use std::collections::HashMap;
 
@@ -28,6 +29,7 @@ pub fn call_lifecycle_hook(hook_name: &str) {
     };
 
     let function_name = &hook_info.name;
+    unsafe { message_limits::CURRENT_CALL = None };
 
     ensure_cpython_initialized();
     let interpreter = unsafe { crate::INTERPRETER_OPTION.as_mut() }
@@ -75,7 +77,7 @@ pub fn call_lifecycle_hook(hook_name: &str) {
     if py_result.has_attr("send") {
         let func_name = function_name.clone();
         ic_cdk::spawn(async move {
-            drive_generator(py_result, &func_name, None).await;
+            drive_generator(py_result, &func_name, None, None).await;
         });
     }
 }
@@ -194,9 +196,23 @@ fn execute_guard(guard_name: &str) {
     ));
 }
 
+/// Checks a message against the limits of its method before it is accepted.
+pub fn inspect_limits() -> Result<(), String> {
+    let name = ic_cdk::api::call::method_name();
+    let args = if message_limits::read_arguments(&name)? {
+        let methods = unsafe { METHOD_METADATA.as_ref() }.into_iter().flatten();
+        let params = methods.filter(|m| m.name == name).map(|m| &m.params).next();
+        params.map_or(Vec::new(), |p| decode_candid_args_to_python(&ic_cdk::api::call::arg_data_raw(), p))
+    } else {
+        Vec::new()
+    };
+    let args = basilisk_cpython::PyTuple::new(args).map_err(|e| e.to_rust_err_string())?;
+    message_limits::admit(&name, args.into_object(), false).map(|_| ())
+}
+
 /// Main entry point for canister method execution.
 /// Called by execute_query_method / execute_update_method from lib.rs.
-pub fn execute_canister_method(method_index: i32, _is_update: bool) {
+pub fn execute_canister_method(method_index: i32, is_update: bool) {
     let method_info = unsafe {
         METHOD_METADATA
             .as_ref()
@@ -207,16 +223,9 @@ pub fn execute_canister_method(method_index: i32, _is_update: bool) {
     };
 
     let function_name = &method_info.name;
-
-    // Execute guard function if present
-    if let Some(guard_name) = &method_info.guard {
-        if guard_name == "guard_against_non_controllers" {
-            // Built-in guard: use efficient Rust-level is_controller check
-            if !ic_cdk::api::is_controller(&ic_cdk::api::caller()) {
-                ic_cdk::trap("Not Authorized: only controllers of this canister may call this method");
-            }
-        } else {
-            execute_guard(guard_name);
+    if is_update {
+        if let Err(refusal) = message_limits::read_arguments(function_name) {
+            return ic_cdk::api::call::reject(&refusal);
         }
     }
 
@@ -259,10 +268,32 @@ pub fn execute_canister_method(method_index: i32, _is_update: bool) {
             "Failed to create args tuple: {}",
             e.to_rust_err_string()
         ));
-    });
+    }).into_object();
+
+    let call = if is_update {
+        match message_limits::admit(function_name, args_tuple.clone(), true) {
+            Ok(call) => Some(call),
+            Err(refusal) => return ic_cdk::api::call::reject(&refusal),
+        }
+    } else {
+        None
+    };
+    unsafe { message_limits::CURRENT_CALL = call.clone() };
+
+    // Execute guard function if present
+    if let Some(guard_name) = &method_info.guard {
+        if guard_name == "guard_against_non_controllers" {
+            // Built-in guard: use efficient Rust-level is_controller check
+            if !ic_cdk::api::is_controller(&ic_cdk::api::caller()) {
+                ic_cdk::trap("Not Authorized: only controllers of this canister may call this method");
+            }
+        } else {
+            execute_guard(guard_name);
+        }
+    }
 
     let py_result = py_func
-        .call(&args_tuple.into_object(), None)
+        .call(&args_tuple, None)
         .unwrap_or_else(|e| {
             ic_cdk::trap(&format!(
                 "Error calling '{}': {}",
@@ -276,18 +307,17 @@ pub fn execute_canister_method(method_index: i32, _is_update: bool) {
         let return_type = method_info.returns.clone();
         let manual_reply = method_info.manual_reply;
         let func_name = function_name.clone();
-        execute_async_generator(py_result, return_type, manual_reply, func_name);
+        execute_async_generator(py_result, return_type, manual_reply, func_name, call);
         return;
     }
 
     // For Manual[T] methods, the Python function already called ic.reply()
-    if method_info.manual_reply {
-        return;
+    if !method_info.manual_reply {
+        // Encode result back to Candid and reply
+        let result_bytes = encode_python_to_candid(&py_result, &method_info.returns);
+        ic_cdk::api::call::reply_raw(&result_bytes);
     }
-
-    // Encode result back to Candid and reply
-    let result_bytes = encode_python_to_candid(&py_result, &method_info.returns);
-    ic_cdk::api::call::reply_raw(&result_bytes);
+    message_limits::charge(&call, 0);
 }
 
 /// Drive a Python generator through async cross-canister calls.
@@ -299,15 +329,16 @@ fn execute_async_generator(
     return_type: String,
     manual_reply: bool,
     func_name: String,
+    call: Option<basilisk_cpython::PyObjectRef>,
 ) {
     ic_cdk::spawn(async move {
-        let result = drive_generator(generator, &func_name, Some(return_type.clone())).await;
+        let result = drive_generator(generator, &func_name, Some(return_type.clone()), call.clone()).await;
 
-        if manual_reply {
-            return;
+        if !manual_reply {
+            let result_bytes = encode_python_to_candid(&result, &return_type);
+            ic_cdk::api::call::reply_raw(&result_bytes);
         }
-        let result_bytes = encode_python_to_candid(&result, &return_type);
-        ic_cdk::api::call::reply_raw(&result_bytes);
+        message_limits::charge(&call, 0);
     });
 }
 
@@ -323,6 +354,7 @@ pub fn drive_generator(
     generator: basilisk_cpython::PyObjectRef,
     func_name: &str,
     return_type: Option<String>,
+    call: Option<basilisk_cpython::PyObjectRef>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = basilisk_cpython::PyObjectRef> + 'static>> {
     let func_name = func_name.to_string();
     Box::pin(async move {
@@ -330,6 +362,7 @@ pub fn drive_generator(
         let mut send_value = basilisk_cpython::PyObjectRef::none();
 
         loop {
+            unsafe { message_limits::CURRENT_CALL = call.clone() };
             if let Some(return_type) = &return_type {
                 unsafe {
                     crate::CURRENT_RETURN_TYPE = Some(return_type.clone());
@@ -347,7 +380,7 @@ pub fn drive_generator(
                         let return_type_hint = yielded.get_attr("_return_candid_type")
                             .ok()
                             .and_then(|obj| if obj.is_none() { None } else { obj.extract_str().ok() });
-                        let call_result = perform_service_call(&yielded).await;
+                        let call_result = perform_service_call(&yielded, &call).await;
                         send_value = match call_result {
                             Ok(raw_bytes) => {
                                 let py_val = if return_raw {
@@ -377,7 +410,7 @@ pub fn drive_generator(
                         };
                     } else if yielded.has_attr("send") {
                         // It's a sub-generator — recursively drive it
-                        send_value = drive_generator(yielded, &func_name, return_type.clone()).await;
+                        send_value = drive_generator(yielded, &func_name, return_type.clone(), call.clone()).await;
                     } else {
                         // Unknown yielded type — pass it through as-is
                         send_value = yielded;
@@ -402,6 +435,7 @@ pub fn drive_generator(
 /// Extract fields from a Python _ServiceCall object and make an IC inter-canister call.
 async fn perform_service_call(
     service_call: &basilisk_cpython::PyObjectRef,
+    call: &Option<basilisk_cpython::PyObjectRef>,
 ) -> Result<Vec<u8>, (ic_cdk::api::call::RejectionCode, String)> {
     // Extract canister_principal — may be a plain string (from ic.call_raw)
     // or a Principal Python object with ._text attribute.
@@ -446,7 +480,7 @@ async fn perform_service_call(
     // The args field is a tuple of Python objects — encode them generically
     let args_raw = encode_service_call_args(service_call);
 
-    ic_cdk::api::call::call_raw(ic_principal, &method_name, &args_raw, payment).await
+    message_limits::call_raw(call, ic_principal, &method_name, &args_raw, payment).await
 }
 
 /// Encode the args from a _ServiceCall to Candid bytes.
