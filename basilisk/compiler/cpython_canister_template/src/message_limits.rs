@@ -10,18 +10,7 @@ extern "C" {
 
 pub static mut CURRENT_CALL: Option<PyObjectRef> = None;
 
-/// Cycles the system holds back for the answers to open calls.
-static mut HELD: u128 = 0;
-
 static mut SETTLING: bool = false;
-
-struct Held(u128);
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        unsafe { HELD -= self.0 };
-    }
-}
 
 pub struct Running(Option<PyObjectRef>);
 
@@ -38,12 +27,14 @@ impl Running {
         self.0.clone()
     }
 
-    pub fn has_limit(&self) -> bool {
-        self.0.as_ref().is_some_and(has_limit)
+    /// Tells whether the call saves its count before it works.
+    pub fn begin(&self) -> bool {
+        tell(&self.0, "begin", vec![int(balance())]);
+        self.0.as_ref().is_some_and(saves)
     }
 
-    pub fn tell(&self, what: &str) {
-        tell(&self.0, what, vec![]);
+    pub fn wait(&self) {
+        tell(&self.0, "wait", vec![]);
     }
 
     pub fn end(mut self) {
@@ -70,17 +61,14 @@ fn settle_soon() {
     if unsafe { std::mem::replace(&mut SETTLING, true) } {
         return;
     }
-    ic_cdk_timers::set_timer(std::time::Duration::from_secs(1), || {
+    ic_cdk_timers::set_timer(std::time::Duration::ZERO, || {
         unsafe { SETTLING = false };
-        let own = held("<ic-cdk internal> timer_executor".len(), 15);
-        if !ask("settle", vec![int(balance() + own), int(ic_cdk::api::time() as u128)]).is_true() {
-            settle_soon();
-        }
+        ask("settle", vec![int(balance())]);
     });
 }
 
 fn balance() -> u128 {
-    ic_cdk::api::canister_balance128() + unsafe { HELD }
+    ic_cdk::api::canister_balance128()
 }
 
 fn cost(ask_system: impl FnOnce(u32)) -> u128 {
@@ -101,8 +89,8 @@ fn sending(method: usize, args: usize) -> u128 {
     here(260_000 + 1_000 * (method + args))
 }
 
-fn held(method: usize, args: usize) -> u128 {
-    cost(|dst| unsafe { cost_call(method as u64, args as u64, dst) }).saturating_sub(sending(method, args))
+fn held() -> u128 {
+    cost(|dst| unsafe { cost_call(0, 0, dst) }) - sending(0, 0)
 }
 
 fn checked<T>(result: Result<T, basilisk_cpython::PyError>) -> T {
@@ -141,7 +129,7 @@ pub fn read_arguments(method: &str) -> Result<usize, String> {
 
 pub fn admit(method: &str, args: PyObjectRef) -> Result<PyObjectRef, String> {
     let mut all = message(method);
-    all.extend([args, int(balance()), int(new_canister())]);
+    all.extend([args, int(balance()), int(new_canister()), int(held())]);
     let answer = ask("admit", all);
     answer.extract_str().map_or_else(|_| Ok(answer), Err)
 }
@@ -151,8 +139,8 @@ pub fn refuse(reason: &str) {
     ic_cdk::api::call::reject(reason);
 }
 
-pub fn has_limit(call: &PyObjectRef) -> bool {
-    !checked(call.get_attr("who")).is_none()
+pub fn saves(call: &PyObjectRef) -> bool {
+    checked(call.get_attr("saves")).is_true()
 }
 
 pub fn current() -> PyObjectRef {
@@ -177,14 +165,11 @@ pub async fn call_raw(
     if let Poll::Ready(failed) = std::future::poll_fn(|cx| Poll::Ready(answer.as_mut().poll(cx))).await {
         return failed;
     }
-    let held = Held(held(method.len(), args.len()));
-    unsafe { HELD += held.0 };
     charge(call, (sending(method.len(), args.len()) + payment as u128) as i128);
     if id != ic_cdk::id() || !method.is_empty() {
         tell(call, "wait", vec![]);
     }
     let result = answer.await;
-    drop(held);
     let answered = here(5_400_000 + 1_000 * result.as_ref().map_or(0, |bytes| bytes.len()));
     charge(call, answered as i128 - ic_cdk::api::call::msg_cycles_refunded128() as i128);
     result
@@ -196,9 +181,11 @@ pub async fn save_counts(call: &Option<PyObjectRef>) -> bool {
 }
 
 pub async fn start(call: &PyObjectRef, args: PyObjectRef, encoded: &[u8]) -> Result<(), String> {
-    if !save_counts(&Some(call.clone())).await {
+    let limited = !checked(call.get_attr("who")).is_none();
+    if !save_counts(&Some(call.clone())).await && limited {
         return Err("Too many calls at once. Try again in a moment.".into());
     }
+    unsafe { CURRENT_CALL = Some(call.clone()) };
     let refusal = invoke(call, "start", vec![args, checked(PyObjectRef::from_bytes(encoded)), int(balance())]);
     checked(refusal.extract_str().map(|why| if why.is_empty() { Ok(()) } else { Err(why) }))
 }

@@ -18,10 +18,11 @@ RUN = 5_400_000
 RECEIVE, RECEIVE_BYTE = 1_200_000, 2_000
 CALL = 260_000
 TIMER = 3 * RUN + CALL
+LOOK = TIMER + 21_000_000
 NEW_CANISTER = 500 * 10**9
 MOST = 41 * 10**9
+HELD = 42_102_552_000
 RESERVE = 2 * 10**9
-MINUTE = 60 * 10**9
 
 GENERATOR_OR_COROUTINE = 0x2A0
 
@@ -105,6 +106,7 @@ class Meter:
         self.crashes: list = []
         self.paid = 0
         self.scale = 1.0
+        self.held = HELD
 
     def turn(self, now: int) -> None:
         if now // HOUR != self.hour:
@@ -119,25 +121,19 @@ class Meter:
         elif who:
             self.callers[who] = max(0, self.callers.get(who, 0) + cycles)
 
-    def settle(self, balance: int, now: int) -> bool:
-        """The last crash waits while more is gone than it can cost: the system holds cycles back for open calls."""
-        most = int(MOST * self.scale)
-        while self.crashes:
-            who, before, when = self.crashes[0]
-            after = self.crashes[1][1] if self.crashes[1:] else balance + self.paid
-            if before - after > most and not self.crashes[1:] and now - when < MINUTE:
-                return False
-            self.count(who, min(max(0, before - after), most) + int(TIMER * self.scale))
-            del self.crashes[0]
-        return True
+    def settle(self, balance: int) -> None:
+        """What the system holds back for open calls is a multiple of `held`, and no crash costs as much."""
+        levels = [level for _, level in self.crashes[1:]] + [balance + self.paid]
+        for (who, before), after in zip(self.crashes, levels):
+            lost = (before - after) % self.held
+            self.count(who, (lost if lost < MOST * self.scale else 0) + int(LOOK * self.scale))
+        self.crashes = []
 
     def used_up(self, who: str, used: int, amount: float, since: int = 0) -> bool:
         waiting = self.waiting.get(who, {}).items()
         return not used + sum(call.reserved for call, hour in waiting if hour >= since) < amount
 
     def refusal(self, who: str, rule: "Rule") -> str:
-        if any(crashed == who for crashed, _, _ in self.crashes):
-            return "The last call failed. Try again in a moment."
         if who != STRANGERS:
             full = self.used_up(who, self.callers.get(who, 0), _cycles(rule.tc_per_caller_per_day or 0))
             return "You have used up today's limit. Try again tomorrow." if full else ""
@@ -156,10 +152,13 @@ class Call:
         self.method, self.who, self.rule, self.fees = method, who, rule, fees
         self.counted: Optional[int] = None
         self.spent = self.reserved = 0
+        self.saves = False
         self.arguments: Optional[bytes] = None
 
-    def begin(self) -> None:
+    def begin(self, balance: int) -> None:
         self.counted = -self.fees
+        self.saves = self.who is not None or bool(meter.crashes)
+        meter.settle(balance)
 
     def charge(self, cycles: int) -> None:
         now = basilisk.ic.performance_counter(1)
@@ -177,12 +176,12 @@ class Call:
     def start(self, args: tuple, encoded: bytes, balance: int) -> str:
         self.arguments = encoded
         meter.turn(basilisk.ic.time())
-        meter.settle(balance, basilisk.ic.time())
+        meter.settle(balance)
         return _judge(self.method, self.rule, args)[1]
 
     def end(self, crashed: bool, balance: int) -> bool:
         if crashed and self.counted is not None:
-            meter.crashes.append((self.who, balance + meter.paid, basilisk.ic.time()))
+            meter.crashes.append((self.who, balance + meter.paid))
         elif self.counted is not None:
             self.charge(0)
             if self.reserved:
@@ -196,13 +195,13 @@ def own_work(parent: Optional[Call], timer: bool) -> Call:
     if timer:
         return Call(parent.method, parent.who, parent.rule, TIMER) if parent else Call("", None, Rule(), TIMER)
     call = Call("", None, Rule(), RUN)
-    call.begin()
+    call.counted = -RUN
     return call
 
 
-def settle(balance: int, now: int) -> bool:
+def settle(balance: int) -> None:
     meter.paid += int(TIMER * meter.scale)
-    return meter.settle(balance, now)
+    meter.settle(balance)
 
 
 def _from_canister() -> bool:
@@ -247,19 +246,16 @@ def _judge(method: str, rule: Rule, args: tuple) -> tuple:
     return who, meter.refusal(who, rule)
 
 
-def admit(method: str, size: int, args: tuple, balance: int, new_canister: int) -> Union[Call, str]:
-    now = basilisk.ic.time()
-    meter.turn(now)
-    meter.scale = new_canister / NEW_CANISTER
-    fees = _fees(size)
-    meter.settle(balance + int((fees - RUN) * meter.scale), now)
-    rule = _rule(method)
-    who, refusal = _judge(method, rule, args)
-    if refusal:
-        return refusal
-    call = Call(method, who, rule, fees)
-    call.begin()
-    return call
+def admit(method: str, size: int, args: tuple, balance: int, new_canister: int, held: int) -> Union[Call, str]:
+    meter.turn(basilisk.ic.time())
+    meter.scale, meter.held = new_canister / NEW_CANISTER, held
+    fees, rule = _fees(size), _rule(method)
+    call = Call(method, None, rule, fees)
+    saves = bool(meter.crashes)
+    meter.settle(balance + int((fees - RUN) * meter.scale))
+    call.who, refusal = _judge(method, rule, args)
+    call.counted, call.saves = -fees, saves or call.who is not None
+    return refusal or call
 
 
 def refused(size: int) -> None:

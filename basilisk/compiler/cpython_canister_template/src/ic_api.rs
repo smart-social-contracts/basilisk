@@ -938,9 +938,8 @@ unsafe fn resolve_timer_callback(callback: &PyObjectRef) -> String {
 }
 
 fn run_timer(func_name: &str, running: Running) {
-    running.tell("begin");
     let func_name = func_name.to_string();
-    if running.has_limit() {
+    if running.begin() {
         ic_cdk::spawn(async move {
             message_limits::save_counts(&running.call()).await;
             if let Some(generator) = start_timer(&func_name, &running) {
@@ -1002,7 +1001,7 @@ unsafe extern "C" fn ic_set_timer(
     let delay = std::time::Duration::from_secs(delay_secs);
     let running = Running::own_work(&message_limits::current(), true);
     if delay_secs <= 60 {
-        running.tell("wait");
+        running.wait();
     }
     let timer_id = ic_cdk_timers::set_timer(delay, move || run_timer(&func_name, running));
 

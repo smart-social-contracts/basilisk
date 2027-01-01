@@ -60,7 +60,7 @@ def check(ic, method, args, size, subnet):
     needed = limits.read_arguments(method, size)
     if isinstance(needed, str):
         return needed
-    return limits.admit(method, size, args[:needed], ic.balance, subnet)
+    return limits.admit(method, size, args[:needed], ic.balance, subnet, limits.HELD * subnet // NODES_13)
 
 
 def inspect(ic, method, *args, who=ANN, size=100):
@@ -83,7 +83,7 @@ def run(ic, method, *args, cost=0, crash=False, subnet=NODES_13, **message):
     call = enter(ic, method, *args, subnet=subnet, **message)
     if isinstance(call, str):
         return call
-    if call.who:
+    if call.saves:
         call.charge(0)
         refusal = call.start(args, b"DIDL", ic.balance)
         if refusal:
@@ -215,7 +215,7 @@ def test_a_crash_is_charged_to_its_caller(ic, strangers):
     assert "limit" in inspect(ic, "crash")
     assert "limit" in run(ic, "crash")
     used = limits.meter.today if strangers else limits.meter.callers[ANN]
-    assert used == 2 * (10**10 + limits._fees(100) + limits.TIMER)
+    assert used == 2 * (10**10 + limits._fees(100) + limits.LOOK)
     assert limits.meter.crashes == []
 
 
@@ -225,38 +225,36 @@ def test_crashes_of_several_callers_are_told_apart(ic):
     for call, cost in zip(calls, (10**9, 5 * 10**9, 2 * 10**9)):
         call.end(True, ic.balance)
         ic.balance -= cost
-    assert limits.settle(ic.balance - limits.TIMER, ic.now)
-    assert limits.meter.callers == {ANN: 3 * 10**9 + 2 * limits.TIMER, BOB: 5 * 10**9 + limits.TIMER}
+    limits.settle(ic.balance - limits.TIMER)
+    assert limits.meter.callers == {ANN: 3 * 10**9 + 2 * limits.LOOK, BOB: 5 * 10**9 + limits.LOOK}
 
 
 def test_what_others_cost_is_not_part_of_a_crash(ic):
     declare("crash", MEMBERS)
     declare("work", basilisk.update(allow=lambda: True))
     run(ic, "crash", crash=True)
-    run(ic, "work", who=BOB, cost=3 * 10**10)
-    run(ic, "work", who=BOB)
-    assert limits.meter.callers == {ANN: limits._fees(100) + limits.TIMER}
+    assert run(ic, "work", who=BOB, cost=3 * 10**10).saves
+    assert not run(ic, "work", who=BOB).saves
+    run(ic, "crash", crash=True)
+    timer = limits.own_work(None, True)
+    timer.begin(ic.balance)
+    assert timer.saves
+    assert limits.meter.callers == {ANN: 2 * (limits._fees(100) + limits.LOOK)}
 
 
-def test_who_crashed_waits_until_the_cost_is_known(ic):
+@pytest.mark.parametrize("opened", [-3, 0, 1, 20])
+def test_what_the_system_holds_for_open_calls_is_not_part_of_a_crash(ic, opened):
     declare("crash", MEMBERS)
-    run(ic, "crash", cost=10**9, crash=True)
-    ic.balance -= 42 * 10**9
-    assert not limits.settle(ic.balance, ic.now)
-    assert inspect(ic, "crash") == "The last call failed. Try again in a moment."
-    assert inspect(ic, "crash", who=BOB) == ""
-    ic.balance += 42 * 10**9
-    assert limits.settle(ic.balance, ic.now)
-    assert limits.meter.callers[ANN] == 10**9 - limits.TIMER + limits._fees(100)
+    run(ic, "crash", cost=4 * 10**10, crash=True)
+    limits.settle(ic.balance - opened * limits.HELD - limits.TIMER)
+    assert limits.meter.callers[ANN] == 4 * 10**10 + limits._fees(100) + limits.LOOK
 
 
-def test_after_a_minute_a_crash_costs_what_a_message_can_cost_at_most(ic):
+def test_a_balance_that_grew_after_a_crash_is_not_a_cost(ic):
     declare("crash", MEMBERS)
     run(ic, "crash", crash=True)
-    ic.balance -= 10**12
-    wait(ic, 60)
-    assert limits.settle(ic.balance, ic.now)
-    assert limits.meter.callers[ANN] == limits.MOST + limits.TIMER + limits._fees(100)
+    limits.settle(ic.balance + 10**6 - limits.TIMER)
+    assert limits.meter.callers[ANN] == limits._fees(100) + limits.LOOK
 
 
 def test_a_loss_without_a_crash_is_nobodys(ic):
@@ -337,7 +335,7 @@ def test_a_timer_is_charged_to_who_set_it(ic):
     counted, ic.instructions = limits.meter.today, 0
     timer, cleared = limits.own_work(call, True), limits.own_work(call, True)
     timer.wait()
-    timer.begin()
+    timer.begin(ic.balance)
     timer.charge(7)
     assert not timer.end(False, ic.balance)
     assert limits.meter.today == counted + limits.TIMER + 7
@@ -350,7 +348,7 @@ def test_a_timer_is_charged_to_who_set_it(ic):
 @pytest.mark.parametrize("timer, fee", [(True, limits.TIMER), (False, limits.RUN)])
 def test_what_the_canister_does_by_itself_is_charged_to_nobody(ic, timer, fee):
     call = limits.own_work(None, timer)
-    call.begin()
+    call.begin(ic.balance)
     call.wait()
     assert not call.end(False, ic.balance)
     assert limits.meter.paid == fee

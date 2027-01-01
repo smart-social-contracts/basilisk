@@ -211,6 +211,7 @@ fn execute_guard(method_info: &MethodInfo) {
 }
 
 pub fn check_limits(name: &str) -> Result<(), String> {
+    unsafe { message_limits::CURRENT_CALL = None };
     let wanted = message_limits::read_arguments(name)?;
     let methods = unsafe { METHOD_METADATA.as_ref() }.into_iter().flatten();
     let args = methods.filter(|m| m.name == name).map(|m| decode_early(m, wanted)).next();
@@ -306,13 +307,12 @@ pub fn execute_canister_method(method_index: i32, is_update: bool) {
     let bytes = ic_cdk::api::call::arg_data_raw();
     let decode = move |bytes: &[u8]| decode_args(method_info, bytes, &candid::DecoderConfig::new());
 
-    if message_limits::has_limit(&call) {
+    if message_limits::saves(&call) {
         ic_cdk::spawn(async move {
             if let Err(refusal) = message_limits::start(&call, args, &bytes).await {
                 running.end();
                 return ic_cdk::api::call::reject(&refusal);
             }
-            unsafe { message_limits::CURRENT_CALL = running.call() };
             execute_guard(method_info);
             if let Some(generator) = start_method(method_info, decode(&bytes)) {
                 finish_method(method_info, generator, running.call()).await;
