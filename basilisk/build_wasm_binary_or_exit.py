@@ -72,6 +72,14 @@ def _get_frozen_stdlib_preamble() -> str:
         return f.read() + "\n"
 
 
+def exit_if_template_ignores_limits(template_wasm_path: str, methods: list):
+    with open(template_wasm_path, "rb") as f:
+        knows_limits = b"_basilisk_limits" in f.read()
+    if not knows_limits and any(m["method_type"] == "update" for m in methods):
+        print(red(f"{template_wasm_path} is an older template: it would let everybody call every @update."))
+        sys.exit(1)
+
+
 def build_with_template(
     paths: Paths, canister_name: str, cargo_env: dict[str, str], verbose: bool
 ):
@@ -103,10 +111,6 @@ def build_with_template(
             sys.exit(1)
         print(red("Template wasm not found. Building from source..."))
         template_wasm_path = build_template_from_source(paths, cargo_env, verbose)
-    with open(template_wasm_path, "rb") as f:
-        if b"_basilisk_limits" not in f.read():
-            print(red(f"{template_wasm_path} is an older template: it would ignore who may call an @update."))
-            sys.exit(1)
 
     # 2. Read the user's Python source
     python_source = read_python_source(paths)
@@ -187,6 +191,8 @@ def build_with_template(
 
     # 3b. Inject __shell__ and __browse__ if opted in via __basilisk_features__.
     python_source = inject_builtin_endpoints(python_source, methods, verbose)
+
+    exit_if_template_ignores_limits(template_wasm_path, methods)
 
     # 3c. Inject automatic schema upgrade check into post_upgrade.
     # If ic_python_db is present, check_upgrade_compatibility() runs after the
