@@ -94,4 +94,5 @@ def member_read() -> text:
 @query
 def counted() -> text:
     members_used = sum(meter.callers.values())
-    return f"{meter.today} {meter.this_hour} {meter.missing} {members_used} {sum(meter.reserved.values())}"
+    reserved = sum(call.reserved for calls in meter.waiting.values() for call in calls)
+    return f"{meter.today} {meter.this_hour} {len(meter.crashes)} {members_used} {reserved} {meter.paid}"

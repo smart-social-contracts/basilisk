@@ -49,54 +49,57 @@ def ic(monkeypatch):
     return fake
 
 
+MEMBERS = basilisk.update(allow=lambda: True, tc_per_caller_per_day=0.02)
+
+
 def declare(name, decorator):
-    """What a canister's main.py does with `@decorator def name(): ...`."""
     limits._methods[name] = decorator(lambda: None)
 
 
+def check(ic, method, args, size, subnet):
+    needed = limits.read_arguments(method, size)
+    if isinstance(needed, str):
+        return needed
+    return limits.admit(method, size, args[:needed], ic.balance, subnet)
+
+
 def inspect(ic, method, *args, who=ANN, size=100):
-    """What inspect_message does: '' when the message is accepted."""
     ic.who, ic.instructions = who, 0
-    needed = limits.read_arguments(method, size, True)
-    answer = needed if isinstance(needed, str) else limits.admit(method, size, args if needed else ())
+    kept, limits.meter = limits.meter, copy.deepcopy(limits.meter)
+    answer = check(ic, method, args, size, NODES_13)
+    limits.meter = kept
     return answer if isinstance(answer, str) else ""
 
 
 def enter(ic, method, *args, who=ANN, size=100, subnet=NODES_13):
-    """The method's check of one message, paid by the canister whatever the answer."""
     ic.who, ic.instructions = who, 0
-    refusal = limits.read_arguments(method, size, False)
-    answer = refusal if isinstance(refusal, str) else limits.admit(method, size, args, ic.balance, subnet)
-    ic.balance -= limits._fees(size) * subnet // NODES_13
+    ic.balance -= (limits._fees(size) - limits.RUN) * subnet // NODES_13
+    answer = check(ic, method, args, size, subnet)
+    ic.balance -= limits.RUN * subnet // NODES_13
     return answer
 
 
 def run(ic, method, *args, cost=0, crash=False, subnet=NODES_13, **message):
-    """One message whose work takes `cost` instructions. A crash before the first wait takes back what was counted."""
-    before = copy.deepcopy(limits.meter)
     call = enter(ic, method, *args, subnet=subnet, **message)
     if isinstance(call, str):
         return call
-    if call.careful:
-        call.wait()
-    elif crash:
-        limits.meter = before
-    ic.instructions, ic.balance = cost, ic.balance - cost * subnet // NODES_13
-    if call.careful or not crash:
-        call.end(crash)
+    if call.who:
+        call.charge(0)
+        refusal = call.start(args, b"DIDL", ic.balance)
+        if refusal:
+            call.end(False, ic.balance)
+            return refusal
+    if crash:
+        call.end(True, ic.balance)
+    ic.balance -= cost * subnet // NODES_13
+    if not crash:
+        ic.instructions = cost
+        call.end(False, ic.balance)
     return call
 
 
 def wait(ic, seconds):
     ic.now += seconds * 10**9
-
-
-def lose(ic, cycles):
-    """Cycles leave the balance and no call is to blame."""
-    declare("nothing", basilisk.update)
-    run(ic, "nothing", who=CONTROLLER)
-    ic.balance -= cycles
-    run(ic, "nothing", who=CONTROLLER)
 
 
 def test_a_bare_update_is_for_controllers(ic):
@@ -139,12 +142,11 @@ def test_size_is_checked_first(ic):
     assert inspect(ic, "small", size=51, who=CONTROLLER) == ""
 
 
-def test_arguments_are_read_early_only_when_needed(ic):
-    declare("join", basilisk.update(allow=lambda code: True))
+def test_only_the_arguments_that_allow_takes_are_read_early(ic):
+    declare("join", basilisk.update(allow=lambda code, name: True))
     declare("post", basilisk.update(allow=lambda: True))
     declare("ask", basilisk.update(strangers=True))
-    assert [limits.read_arguments(m, 9, True) for m in ("join", "post", "ask")] == [True, False, False]
-    assert [limits.read_arguments(m, 9, False) for m in ("join", "post", "ask")] == [True, False, True]
+    assert [limits.read_arguments(method, 9) for method in ("join", "post", "ask")] == [2, 0, 0]
 
 
 def test_who_may_send_a_query_as_an_update(ic):
@@ -201,97 +203,115 @@ def test_a_larger_subnet_costs_more(ic):
     declare("ask", basilisk.update(strangers=True))
     run(ic, "ask", cost=10**9, subnet=NODES_13 * 34 // 13)
     assert limits.meter.today == pytest.approx((10**9 + limits._fees(100)) * 34 / 13, abs=10)
-    run(ic, "ask", subnet=NODES_13 * 34 // 13)
-    assert abs(limits.meter.missing) < 10
-
-
-def test_a_first_crash_is_missing_from_the_balance(ic):
-    declare("crash", basilisk.update(strangers=True))
-    run(ic, "crash")
-    counted = limits.meter.today
-    run(ic, "crash", cost=10**9, crash=True)
-    assert limits.meter.today == counted
-    run(ic, "crash")
-    assert limits.meter.missing == 10**9 + limits._fees(100)
-    ic.balance += 10**13
-    run(ic, "crash")
-    assert limits.meter.missing == 0
+    run(ic, "ask", crash=True, cost=10**9, subnet=NODES_13 * 34 // 13)
+    assert "" == inspect(ic, "ask")
 
 
 @pytest.mark.parametrize("strangers", [True, False])
-def test_once_much_is_missing_a_crash_is_charged_to_its_caller(ic, strangers):
-    rule = {"strangers": True} if strangers else {"allow": lambda: True, "tc_per_caller_per_day": 0.02}
-    declare("crash", basilisk.update(**rule))
-    lose(ic, limits.CRASHES)
+def test_a_crash_is_charged_to_its_caller(ic, strangers):
+    declare("crash", basilisk.update(strangers=True) if strangers else MEMBERS)
     for _ in range(2):
-        assert run(ic, "crash", cost=10**10, crash=True).careful
+        assert not isinstance(run(ic, "crash", cost=10**10, crash=True), str)
+    assert "limit" in inspect(ic, "crash")
     assert "limit" in run(ic, "crash")
     used = limits.meter.today if strangers else limits.meter.callers[ANN]
-    assert used == 2 * (10**10 + limits._fees(100))
-    assert limits.meter.missing == limits.CRASHES
-    assert limits.meter.reserved == {}
+    assert used == 2 * (10**10 + limits._fees(100) + limits.TIMER)
+    assert limits.meter.crashes == []
 
 
-def test_a_loss_nobody_caused_keeps_nobody_out(ic):
+def test_crashes_of_several_callers_are_told_apart(ic):
+    declare("crash", MEMBERS)
+    calls = [enter(ic, "crash", who=who) for who in (ANN, BOB, ANN)]
+    for call, cost in zip(calls, (10**9, 5 * 10**9, 2 * 10**9)):
+        call.end(True, ic.balance)
+        ic.balance -= cost
+    assert limits.settle(ic.balance - limits.TIMER, ic.now)
+    assert limits.meter.callers == {ANN: 3 * 10**9 + 2 * limits.TIMER, BOB: 5 * 10**9 + limits.TIMER}
+
+
+def test_what_others_cost_is_not_part_of_a_crash(ic):
+    declare("crash", MEMBERS)
+    declare("work", basilisk.update(allow=lambda: True))
+    run(ic, "crash", crash=True)
+    run(ic, "work", who=BOB, cost=3 * 10**10)
+    run(ic, "work", who=BOB)
+    assert limits.meter.callers == {ANN: limits._fees(100) + limits.TIMER}
+
+
+def test_who_crashed_waits_until_the_cost_is_known(ic):
+    declare("crash", MEMBERS)
+    run(ic, "crash", cost=10**9, crash=True)
+    ic.balance -= 42 * 10**9
+    assert not limits.settle(ic.balance, ic.now)
+    assert inspect(ic, "crash") == "The last call failed. Try again in a moment."
+    assert inspect(ic, "crash", who=BOB) == ""
+    ic.balance += 42 * 10**9
+    assert limits.settle(ic.balance, ic.now)
+    assert limits.meter.callers[ANN] == 10**9 - limits.TIMER + limits._fees(100)
+
+
+def test_after_a_minute_a_crash_costs_what_a_message_can_cost_at_most(ic):
+    declare("crash", MEMBERS)
+    run(ic, "crash", crash=True)
+    ic.balance -= 10**12
+    wait(ic, 60)
+    assert limits.settle(ic.balance, ic.now)
+    assert limits.meter.callers[ANN] == limits.MOST + limits.TIMER + limits._fees(100)
+
+
+def test_a_loss_without_a_crash_is_nobodys(ic):
     declare("ask", basilisk.update(strangers=True))
-    lose(ic, 50 * limits.CRASHES)
-    assert run(ic, "ask").careful
-    assert limits.meter.today == limits._fees(100)
-    ic.balance += 50 * limits.CRASHES  # the system had only held it back
     run(ic, "ask")
-    assert not run(ic, "ask").careful
+    ic.balance -= 10**12
+    run(ic, "ask")
+    assert limits.meter.today == 2 * limits._fees(100)
 
 
-def test_what_lets_in_once_is_asked_again_after_the_wait(ic):
+def test_others_may_use_up_the_limit_while_a_count_is_saved(ic):
+    basilisk.limits(tc_strangers_per_day=1, tc_strangers_per_hour=0.01)
+    declare("ask", basilisk.update(strangers=True))
+    first, second = enter(ic, "ask"), enter(ic, "ask", who=BOB)
+    assert first.start((), b"DIDL", ic.balance) == ""
+    ic.instructions = 10**10
+    first.end(False, ic.balance)
+    assert "limit for new callers" in second.start((), b"DIDL", ic.balance)
+
+
+def test_what_lets_in_once_is_asked_again(ic):
     codes = ["sesame"]
     declare("join", basilisk.update(allow=lambda code: code in codes, tc_per_caller_per_day=0.1))
-    declare("ask", basilisk.update(strangers=True))
-    lose(ic, limits.CRASHES)
     first, second = (enter(ic, "join", "sesame", who=who) for who in (ANN, BOB))
-    assert first.start(("sesame",), b"DIDL")
+    assert first.start(("sesame",), b"DIDL", ic.balance) == ""
     assert first.arguments == b"DIDL"
     codes.remove("sesame")
-    assert not second.start(("sesame",), b"DIDL")
-    assert enter(ic, "ask").start((), b"DIDL")
+    ic.who = BOB
+    assert second.start(("sesame",), b"DIDL", ic.balance) == "You may not call join."
 
 
-def test_who_has_no_limit_never_waits(ic):
+def test_who_has_no_limit_is_charged_to_nobody(ic):
     declare("work", basilisk.update(allow=lambda: True))
-    lose(ic, 2 * limits.CRASHES)
-    assert not run(ic, "work").careful
+    assert run(ic, "work").who is None
+    assert run(ic, "work", who=CONTROLLER).who is None
 
 
-def test_a_new_day_forgets_what_is_missing(ic):
-    lose(ic, 2 * limits.CRASHES)
-    wait(ic, 86400)
-    run(ic, "nothing", who=CONTROLLER)
-    assert limits.meter.missing == 0
-
-
-def test_storage_is_not_missing(ic):
-    declare("ask", basilisk.update(strangers=True))
-    run(ic, "ask")
-    ic.stable = 2**30 // 65536
-    ic.balance -= 3600 * limits.STORE_GIB_SECOND
-    wait(ic, 3600)
-    run(ic, "ask")
-    assert limits.meter.missing == 0
-
-
-def test_messages_sent_together_reserve_what_they_may_cost(ic):
+def test_calls_that_wait_reserve_what_they_may_cost(ic):
     basilisk.limits(tc_strangers_per_day=1, tc_strangers_per_hour=0.01)
     declare("ask", basilisk.update(strangers=True))
     waiting = []
     while not isinstance(call := enter(ic, "ask"), str):
         call.wait()
+        call.wait()
         waiting.append(call)
     assert len(waiting) == 0.01 * limits.TC / limits.RESERVE
-    for call in waiting:
-        call.charge(10**9)
-        call.end(False)
-    assert limits.meter.reserved == {}
-    enter(ic, "ask").wait()
-    assert limits.meter.reserved == {limits.STRANGERS: 10**9 + limits._fees(100)}
+    wait(ic, 3600)
+    assert inspect(ic, "ask") == ""
+    for call, cost in zip(waiting, (3 * 10**9, 0, 0, 0, 0)):
+        call.charge(cost)
+        call.end(False, ic.balance)
+    assert not any(limits.meter.waiting.values())
+    call = enter(ic, "ask")
+    call.wait()
+    assert call.reserved == 3 * 10**9 + limits._fees(100)
 
 
 def test_what_comes_back_is_not_counted(ic):
@@ -299,38 +319,40 @@ def test_what_comes_back_is_not_counted(ic):
     call = enter(ic, "pay")
     call.charge(10**9)
     call.charge(-(10**9))
-    call.end(False)
+    call.end(False, ic.balance)
     assert limits.meter.today == limits._fees(100)
 
 
 def test_a_refused_canister_pays_for_the_refusal(ic):
     declare("closed", basilisk.update(allow=lambda: False))
-    declare("nothing", basilisk.update)
-    run(ic, "nothing", who=CONTROLLER)
-    expected = limits.meter.expected
     assert enter(ic, "closed", who=CANISTER) == "You may not call closed."
     limits.refused(100)
-    assert ic.accepted == 2 * limits.RUN  # a canister pays for sending its message
-    assert limits.meter.expected == expected
-    assert limits.meter.today == 0
+    assert ic.accepted == 2 * limits.RUN
+    assert (limits.meter.paid, limits.meter.today) == (0, 0)
 
 
 def test_a_timer_is_charged_to_who_set_it(ic):
     declare("later", basilisk.update(strangers=True))
     call = run(ic, "later")
     counted, ic.instructions = limits.meter.today, 0
-    timer = limits.own_work(call, True)
+    timer, cleared = limits.own_work(call, True), limits.own_work(call, True)
+    timer.wait()
+    timer.begin()
     timer.charge(7)
+    assert not timer.end(False, ic.balance)
     assert limits.meter.today == counted + limits.TIMER + 7
+    cleared.wait()
+    assert not cleared.end(True, ic.balance)
+    assert limits.meter.today == counted + limits.TIMER + 7
+    assert not any(limits.meter.waiting.values()) and limits.meter.crashes == []
 
 
 @pytest.mark.parametrize("timer, fee", [(True, limits.TIMER), (False, limits.RUN)])
 def test_what_the_canister_does_by_itself_is_charged_to_nobody(ic, timer, fee):
-    declare("nothing", basilisk.update)
-    run(ic, "nothing", who=CONTROLLER)
-    expected, ic.instructions = limits.meter.expected, 0
     call = limits.own_work(None, timer)
+    call.begin()
     call.wait()
-    call.end(False)
-    assert limits.meter.expected == expected - fee
-    assert (limits.meter.today, limits.meter.callers, limits.meter.reserved) == (0, {}, {})
+    assert not call.end(False, ic.balance)
+    assert limits.meter.paid == fee
+    assert (limits.meter.today, limits.meter.callers, limits.meter.waiting) == (0, {}, {})
+    assert not call.end(True, ic.balance)

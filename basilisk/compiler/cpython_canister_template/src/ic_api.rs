@@ -937,8 +937,29 @@ unsafe fn resolve_timer_callback(callback: &PyObjectRef) -> String {
     gen_name
 }
 
-/// Runs a timer's callback and counts its cost.
 fn run_timer(func_name: &str, running: Running) {
+    running.tell("begin");
+    let func_name = func_name.to_string();
+    if running.has_limit() {
+        ic_cdk::spawn(async move {
+            message_limits::save_counts(&running.call()).await;
+            if let Some(generator) = start_timer(&func_name, &running) {
+                crate::drive_generator(generator, &func_name, None, running.call()).await;
+            }
+            running.end();
+        });
+        return;
+    }
+    match start_timer(&func_name, &running) {
+        Some(generator) => ic_cdk::spawn(async move {
+            crate::drive_generator(generator, &func_name, None, running.call()).await;
+            running.end();
+        }),
+        None => running.end(),
+    }
+}
+
+fn start_timer(func_name: &str, running: &Running) -> Option<PyObjectRef> {
     unsafe { message_limits::CURRENT_CALL = running.call() };
     let interpreter = unsafe { crate::INTERPRETER_OPTION.as_mut() }
         .expect("SystemError: missing python interpreter");
@@ -947,18 +968,10 @@ fn run_timer(func_name: &str, running: Running) {
             ic_cdk::trap(&format!("Timer callback '{}' not found: {}", func_name, e.to_rust_err_string()));
         });
     match py_func.call_no_args() {
-        // If the callback returns a generator, drive it async
-        Ok(result) if result.has_attr("send") => {
-            let cb_name = func_name.to_string();
-            ic_cdk::spawn(async move {
-                let _ = crate::drive_generator(result, &cb_name, None, running.call()).await;
-                running.end();
-            });
-        }
-        Ok(_) => running.end(),
+        Ok(result) => Some(result).filter(|r| r.has_attr("send")),
         Err(e) => {
             ic_cdk::println!("Timer callback '{}' error: {}", func_name, e.to_rust_err_string());
-            running.end();
+            None
         }
     }
 }
@@ -987,7 +1000,10 @@ unsafe extern "C" fn ic_set_timer(
     let func_name = resolve_timer_callback(&callback);
 
     let delay = std::time::Duration::from_secs(delay_secs);
-    let running = Running::own_work(&message_limits::current(), true).wait();
+    let running = Running::own_work(&message_limits::current(), true);
+    if delay_secs <= 60 {
+        running.tell("wait");
+    }
     let timer_id = ic_cdk_timers::set_timer(delay, move || run_timer(&func_name, running));
 
     // Return timer_id as int

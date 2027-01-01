@@ -25,7 +25,6 @@ def canister(replica):
     icp("identity", "delete", STRANGER)
 
 
-# What the canister pays to be asked for its status, and for storage as time passes.
 STATUS = 2_500_000
 
 
@@ -40,7 +39,6 @@ def stranger(method, args="()"):
 
 
 def counted():
-    """What strangers used today and this hour, what left the balance without a count, and what members used."""
     answer = icp("canister", "call", EXAMPLE, "counted", "()", "--query").stdout
     return [int(number) for number in re.search(r'"(.*)"', answer)[1].split()]
 
@@ -73,24 +71,21 @@ def test_what_strangers_cost_is_counted(canister, method, args, answer):
     before, balance = counted()[0], cycles()
     assert answer in stranger(method, args).replace("_", "")
     if method in ("open_timer", "open_notify"):
-        time.sleep(10)  # the work ends, and the system gives back what it held for it
+        time.sleep(10)
     assert counted()[0] - before == pytest.approx(balance - cycles(), rel=0.1, abs=3 * STATUS)
 
 
-def test_a_crash_is_charged_to_its_caller_once_much_is_missing(canister):
-    small, large = "(10 : nat64)", "(4_000_000 : nat64)"
+def test_a_crash_is_charged_to_its_caller(canister):
     principal = icp("identity", "principal", "--identity", STRANGER).stdout.strip()
     call_canister(canister, "add_member", f'("{principal}")', example_dir=EXAMPLE_DIR)
-    assert "crashed" in stranger("open_crash", large)
-    assert "285" in stranger("open_work", small)
-    before = counted()
-    assert before[2] > 10**10
-    assert "crashed" in stranger("member_crash", large)
-    assert "285" in stranger("open_work", small)
-    after = counted()
-    assert after[3] - before[3] > 10**10
-    assert after[0] - before[0] < 10**9
-    assert "285" in stranger("member_work", small)
+    for method, by in [("open_crash", 0), ("member_crash", 3)]:
+        before, balance = counted(), cycles()
+        assert "crashed" in stranger(method, "(1_000_000 : nat64)")
+        time.sleep(5)
+        after = counted()
+        assert after[2] == 0
+        assert after[by] - before[by] == pytest.approx(balance - cycles(), rel=0.1)
+        assert after[3 - by] == before[3 - by]
 
 
 def test_strangers_wait_once_their_limit_is_used_up(canister):

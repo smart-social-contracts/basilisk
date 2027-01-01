@@ -14,6 +14,8 @@ use basilisk_cpython::PyObjectRef;
 use crate::wasm_data::{MethodInfo, METHOD_METADATA, TYPE_DEFS, LIFECYCLE};
 use std::collections::HashMap;
 
+const EARLY_VALUES: usize = 100;
+
 /// Call a user-defined lifecycle hook (init, post_upgrade, pre_upgrade, etc.).
 /// Reads the lifecycle metadata from LIFECYCLE global, decodes any Candid init args,
 /// and calls the corresponding Python function.
@@ -208,30 +210,50 @@ fn execute_guard(method_info: &MethodInfo) {
     ));
 }
 
-/// Checks a message against the limits of its method, where no counts are kept: before it is accepted, and in a query
-/// that runs as an update or for another canister.
-pub fn check_limits(name: &str, entering: bool) -> Result<(), String> {
-    let args = if message_limits::read_arguments(name, entering)? {
-        let methods = unsafe { METHOD_METADATA.as_ref() }.into_iter().flatten();
-        methods.filter(|m| m.name == name).map(decode_args).next()
-    } else {
-        None
-    };
-    message_limits::admit(name, args.unwrap_or_else(no_args), false).map(|_| ())
+pub fn check_limits(name: &str) -> Result<(), String> {
+    let wanted = message_limits::read_arguments(name)?;
+    let methods = unsafe { METHOD_METADATA.as_ref() }.into_iter().flatten();
+    let args = methods.filter(|m| m.name == name).map(|m| decode_early(m, wanted)).next();
+    message_limits::admit(name, args.unwrap_or_else(|| args_tuple(Vec::new()))).map(|_| ())
 }
 
-/// The message's arguments as a Python tuple.
-fn decode_args(method_info: &MethodInfo) -> PyObjectRef {
-    let arg_bytes = ic_cdk::api::call::arg_data_raw();
-    // No arguments expected — common case for simple queries
-    if arg_bytes.len() <= 6 && method_info.params.is_empty() {
-        return no_args();
+/// For arguments that nobody pays for reading: a few bytes can describe millions of values.
+fn quota(bytes: &[u8]) -> candid::DecoderConfig {
+    let mut quota = candid::DecoderConfig::new();
+    quota.set_skipping_quota(1_000 + 40 * bytes.len());
+    quota
+}
+
+fn decode_early(method_info: &MethodInfo, wanted: usize) -> PyObjectRef {
+    if wanted == 0 {
+        return args_tuple(Vec::new());
     }
-    args_tuple(decode_candid_args_to_python(&arg_bytes, &method_info.params))
+    let bytes = ic_cdk::api::call::arg_data_raw();
+    let mut args = decode_candid_args(&bytes, &quota(&bytes));
+    args.args.truncate(wanted);
+    if args.args.iter().map(count_values).sum::<usize>() > EARLY_VALUES {
+        ic_cdk::trap(&format!("Too many values in the first arguments of {}.", method_info.name));
+    }
+    args_tuple(candid_args_to_python(args, &method_info.params))
 }
 
-fn no_args() -> PyObjectRef {
-    args_tuple(Vec::new())
+fn count_values(value: &candid::IDLValue) -> usize {
+    use candid::IDLValue::*;
+    1 + match value {
+        Opt(inner) => count_values(inner),
+        Vec(items) => items.iter().map(count_values).sum(),
+        Record(fields) => fields.iter().map(|field| count_values(&field.val)).sum(),
+        Variant(variant) => count_values(&variant.0.val),
+        _ => 0,
+    }
+}
+
+fn decode_args(method_info: &MethodInfo, bytes: &[u8], quota: &candid::DecoderConfig) -> PyObjectRef {
+    // No arguments expected — common case for simple queries
+    if bytes.len() <= 6 && method_info.params.is_empty() {
+        return args_tuple(Vec::new());
+    }
+    args_tuple(candid_args_to_python(decode_candid_args(bytes, quota), &method_info.params))
 }
 
 fn args_tuple(args: Vec<PyObjectRef>) -> PyObjectRef {
@@ -258,47 +280,50 @@ pub fn execute_canister_method(method_index: i32, is_update: bool) {
     let name = &method_info.name;
 
     if !is_update {
+        let bytes = ic_cdk::api::call::arg_data_raw();
+        let mut reading = candid::DecoderConfig::new();
         if ic_cdk::api::in_replicated_execution() {
-            if let Err(refusal) = check_limits(name, true) {
+            if let Err(refusal) = check_limits(name) {
                 return message_limits::refuse(&refusal);
             }
+            reading = quota(&bytes);
         }
         execute_guard(method_info);
-        if let Some(generator) = start_method(method_info, decode_args(method_info)) {
+        if let Some(generator) = start_method(method_info, decode_args(method_info, &bytes, &reading)) {
             ic_cdk::spawn(finish_method(method_info, generator, None));
         }
         return;
     }
 
-    let (early_args, call) = match message_limits::read_arguments(name, true).and_then(|needed| {
-        let args = needed.then(|| decode_args(method_info));
-        let call = message_limits::admit(name, args.clone().unwrap_or_else(no_args), true)?;
-        Ok((args, call))
+    let (args, call) = match message_limits::read_arguments(name).and_then(|wanted| {
+        let args = decode_early(method_info, wanted);
+        message_limits::admit(name, args.clone()).map(|call| (args, call))
     }) {
         Ok(admitted) => admitted,
         Err(refusal) => return message_limits::refuse(&refusal),
     };
-    unsafe { message_limits::CURRENT_CALL = Some(call.clone()) };
     let running = Running::new(call.clone());
+    let bytes = ic_cdk::api::call::arg_data_raw();
+    let decode = move |bytes: &[u8]| decode_args(method_info, bytes, &candid::DecoderConfig::new());
 
-    if message_limits::is_careful(&call) {
-        let args = early_args.unwrap_or_else(|| decode_args(method_info));
+    if message_limits::has_limit(&call) {
         ic_cdk::spawn(async move {
-            if !message_limits::save_counts(&call, &args).await {
+            if let Err(refusal) = message_limits::start(&call, args, &bytes).await {
                 running.end();
-                return ic_cdk::api::call::reject(&format!("You may no longer call {}.", method_info.name));
+                return ic_cdk::api::call::reject(&refusal);
             }
             unsafe { message_limits::CURRENT_CALL = running.call() };
             execute_guard(method_info);
-            if let Some(generator) = start_method(method_info, args) {
+            if let Some(generator) = start_method(method_info, decode(&bytes)) {
                 finish_method(method_info, generator, running.call()).await;
             }
             running.end();
         });
         return;
     }
+    unsafe { message_limits::CURRENT_CALL = Some(call) };
     execute_guard(method_info);
-    match start_method(method_info, early_args.unwrap_or_else(|| decode_args(method_info))) {
+    match start_method(method_info, decode(&bytes)) {
         Some(generator) => ic_cdk::spawn(async move {
             finish_method(method_info, generator, running.call()).await;
             running.end();
@@ -307,7 +332,6 @@ pub fn execute_canister_method(method_index: i32, is_update: bool) {
     }
 }
 
-/// Calls the Python function. A sync method replies here; an async one returns its generator.
 fn start_method(method_info: &MethodInfo, args: PyObjectRef) -> Option<PyObjectRef> {
     let function_name = &method_info.name;
 
@@ -348,7 +372,6 @@ fn start_method(method_info: &MethodInfo, args: PyObjectRef) -> Option<PyObjectR
     None
 }
 
-/// Drives an async method's generator through its cross-canister calls, then replies.
 async fn finish_method(method_info: &MethodInfo, generator: PyObjectRef, call: Option<PyObjectRef>) {
     let result = drive_generator(generator, &method_info.name, Some(method_info.returns.clone()), call).await;
     reply(method_info, &result);
@@ -695,13 +718,19 @@ fn decode_candid_args_to_python(
     arg_bytes: &[u8],
     params: &[crate::wasm_data::ParamInfo],
 ) -> Vec<basilisk_cpython::PyObjectRef> {
-    // A few bytes can describe millions of values.
-    let mut config = candid::DecoderConfig::new();
-    config.set_skipping_quota(1_000 + 20 * arg_bytes.len());
-    let idl_args = candid::IDLArgs::from_bytes_with_config(arg_bytes, &config).unwrap_or_else(|e| {
-        ic_cdk::trap(&format!("Failed to decode Candid args: {}", e));
-    });
+    candid_args_to_python(decode_candid_args(arg_bytes, &candid::DecoderConfig::new()), params)
+}
 
+fn decode_candid_args(arg_bytes: &[u8], quota: &candid::DecoderConfig) -> candid::IDLArgs {
+    candid::IDLArgs::from_bytes_with_config(arg_bytes, quota).unwrap_or_else(|e| {
+        ic_cdk::trap(&format!("Failed to decode Candid args: {}", e));
+    })
+}
+
+fn candid_args_to_python(
+    idl_args: candid::IDLArgs,
+    params: &[crate::wasm_data::ParamInfo],
+) -> Vec<basilisk_cpython::PyObjectRef> {
     let type_defs = unsafe { TYPE_DEFS.as_ref() };
     let empty_map = HashMap::new();
     let type_defs = type_defs.unwrap_or(&empty_map);
@@ -844,7 +873,7 @@ fn idl_value_to_python_typed(
                     candid::types::Label::Id(id) | candid::types::Label::Unnamed(id) => Some(*id),
                     candid::types::Label::Named(name) => Some(candid_field_hash(name)),
                 }).collect();
-                field_defs = try_match_record_type_from_hashes(&field_ids, type_defs);
+                field_defs = type_index().and_then(|index| index.records.get(&sorted(field_ids))).cloned().unwrap_or_default();
             }
 
             // Build hash → (name, type) map for field-name resolution
@@ -894,7 +923,7 @@ fn idl_value_to_python_typed(
                         candid::types::Label::Id(id) | candid::types::Label::Unnamed(id) => {
                             if let Some((name, typ)) = hash_to_field.get(id) {
                                 (add_keyword_underscore(name), Some(typ.as_str()))
-                            } else if let Some(name) = reverse_field_hash(*id, type_defs) {
+                            } else if let Some(name) = reverse_field_hash(*id) {
                                 (add_keyword_underscore(&name), None)
                             } else {
                                 (format!("_{}", id), None)
@@ -943,7 +972,7 @@ fn idl_value_to_python_typed(
                 candid::types::Label::Id(id) | candid::types::Label::Unnamed(id) => {
                     if let Some((name, typ)) = hash_to_case.get(id) {
                         (add_keyword_underscore(name), Some(typ.clone()))
-                    } else if let Some(name) = reverse_field_hash(*id, type_defs) {
+                    } else if let Some(name) = reverse_field_hash(*id) {
                         (add_keyword_underscore(&name), None)
                     } else {
                         (format!("_{}", id), None)
@@ -1430,34 +1459,39 @@ fn is_tuple_record(fields: &[(String, String)]) -> bool {
     })
 }
 
-/// Try to find a matching record type from TYPE_DEFS by matching field hashes.
-/// Used when decoding cross-canister responses where the expected type is unknown.
-/// Returns parsed field definitions if a match is found.
-fn try_match_record_type_from_hashes(
-    field_ids: &[u32],
-    type_defs: &HashMap<String, String>,
-) -> Vec<(String, String)> {
-    if field_ids.is_empty() {
-        return Vec::new();
-    }
-    let mut target: Vec<u32> = field_ids.to_vec();
-    target.sort();
+pub struct TypeIndex {
+    names: HashMap<u32, String>,
+    records: HashMap<Vec<u32>, Vec<(String, String)>>,
+}
 
-    for (_name, def) in type_defs.iter() {
-        let resolved = def.trim();
-        if let Some(inner) = strip_compound_wrapper(resolved, "record") {
+pub static mut TYPE_INDEX: Option<TypeIndex> = None;
+
+pub fn index_types(type_defs: &HashMap<String, String>) -> TypeIndex {
+    let mut index = TypeIndex { names: HashMap::new(), records: HashMap::new() };
+    for name in WELL_KNOWN_FIELD_NAMES {
+        index.names.insert(candid_field_hash(name), name.to_string());
+    }
+    for def in type_defs.values() {
+        for kind in ["record", "variant"] {
+            let Some(inner) = strip_compound_wrapper(def.trim(), kind) else { continue };
             let fields = parse_fields(inner);
-            if fields.len() != target.len() {
-                continue;
-            }
-            let mut hashes: Vec<u32> = fields.iter().map(|(n, _)| candid_field_hash(n)).collect();
-            hashes.sort();
-            if hashes == target {
-                return fields;
+            let hashes: Vec<u32> = fields.iter().map(|(name, _)| candid_field_hash(name)).collect();
+            index.names.extend(hashes.iter().copied().zip(fields.iter().map(|(name, _)| name.clone())));
+            if kind == "record" {
+                index.records.insert(sorted(hashes), fields);
             }
         }
     }
-    Vec::new()
+    index
+}
+
+fn sorted(mut hashes: Vec<u32>) -> Vec<u32> {
+    hashes.sort();
+    hashes
+}
+
+fn type_index() -> Option<&'static TypeIndex> {
+    unsafe { TYPE_INDEX.as_ref() }
 }
 
 /// Try to find a matching variant type from TYPE_DEFS by matching case hashes.
@@ -1522,36 +1556,8 @@ const WELL_KNOWN_FIELD_NAMES: &[&str] = &[
     "id", "key", "token", "principal", "caller", "time", "source", "target",
 ];
 
-/// Try to reverse a Candid field hash to its original name.
-/// First checks TYPE_DEFS field names, then falls back to well-known names.
-fn reverse_field_hash(hash: u32, type_defs: &HashMap<String, String>) -> Option<String> {
-    // Check all field names from TYPE_DEFS
-    for (_name, def) in type_defs.iter() {
-        let resolved = def.trim();
-        // Check record fields
-        if let Some(inner) = strip_compound_wrapper(resolved, "record") {
-            for (field_name, _) in parse_fields(inner) {
-                if candid_field_hash(&field_name) == hash {
-                    return Some(field_name);
-                }
-            }
-        }
-        // Check variant cases
-        if let Some(inner) = strip_compound_wrapper(resolved, "variant") {
-            for (case_name, _) in parse_fields(inner) {
-                if candid_field_hash(&case_name) == hash {
-                    return Some(case_name);
-                }
-            }
-        }
-    }
-    // Check well-known field names
-    for &name in WELL_KNOWN_FIELD_NAMES {
-        if candid_field_hash(name) == hash {
-            return Some(name.to_string());
-        }
-    }
-    None
+fn reverse_field_hash(hash: u32) -> Option<String> {
+    type_index()?.names.get(&hash).cloned()
 }
 
 // ─── Python → Candid conversion ─────────────────────────────────────────────

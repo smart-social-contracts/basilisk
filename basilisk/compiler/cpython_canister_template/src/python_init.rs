@@ -8,7 +8,6 @@
 /// Must run BEFORE the basilisk shim which depends on `import json`.
 const FROZEN_STDLIB_PREAMBLE: &str = include_str!("../../../frozen_stdlib_preamble.py");
 
-/// Who may call an update and what it may cost: the same file the package has, run as basilisk.message_limits.
 const MESSAGE_LIMITS: &str = include_str!("../../../message_limits.py");
 
 /// Full CPython initialization: interpreter + IC module + basilisk shim + user code.

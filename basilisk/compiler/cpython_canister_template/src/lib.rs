@@ -86,6 +86,7 @@ fn init() {
 
     unsafe {
         METHOD_METADATA = Some(method_meta);
+        method_dispatch::TYPE_INDEX = Some(method_dispatch::index_types(&type_defs));
         TYPE_DEFS = Some(type_defs);
         LIFECYCLE = Some(lifecycle);
     }
@@ -105,6 +106,7 @@ fn post_upgrade() {
 
     unsafe {
         METHOD_METADATA = Some(method_meta);
+        method_dispatch::TYPE_INDEX = Some(method_dispatch::index_types(&type_defs));
         TYPE_DEFS = Some(type_defs);
         LIFECYCLE = Some(lifecycle);
     }
@@ -131,10 +133,9 @@ fn heartbeat() {
 
 #[ic_cdk_macros::inspect_message]
 fn inspect_message() {
-    if let Err(refusal) = check_limits(&ic_cdk::api::call::method_name(), false) {
+    if let Err(refusal) = check_limits(&ic_cdk::api::call::method_name()) {
         ic_cdk::trap(&refusal);
     }
-    // The canister's own @inspect_message, if there is one, decides after the limits of @update.
     let has_hook = unsafe {
         LIFECYCLE
             .as_ref()
