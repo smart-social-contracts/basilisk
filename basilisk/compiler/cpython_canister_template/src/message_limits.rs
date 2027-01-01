@@ -23,6 +23,10 @@ impl Running {
         Running::new(ask("own_work", vec![parent.clone(), PyObjectRef::from_bool(timer)]))
     }
 
+    pub fn another(&self) -> Self {
+        Running::own_work(&self.call().unwrap_or_else(PyObjectRef::none), true)
+    }
+
     pub fn call(&self) -> Option<PyObjectRef> {
         self.0.clone()
     }
@@ -176,13 +180,14 @@ pub async fn call_raw(
 }
 
 /// Calls a method that does not exist: what was counted so far stays, whatever happens after the answer.
+/// Tells whether the call may go on.
 pub async fn save_counts(call: &Option<PyObjectRef>) -> bool {
-    !matches!(call_raw(call, ic_cdk::id(), "", &[], 0).await, Err((RejectionCode::SysTransient, _)))
+    let limited = call.as_ref().is_some_and(|call| !checked(call.get_attr("who")).is_none());
+    !matches!(call_raw(call, ic_cdk::id(), "", &[], 0).await, Err((RejectionCode::SysTransient, _))) || !limited
 }
 
 pub async fn start(call: &PyObjectRef, args: PyObjectRef, encoded: &[u8]) -> Result<(), String> {
-    let limited = !checked(call.get_attr("who")).is_none();
-    if !save_counts(&Some(call.clone())).await && limited {
+    if !save_counts(&Some(call.clone())).await {
         return Err("Too many calls at once. Try again in a moment.".into());
     }
     unsafe { CURRENT_CALL = Some(call.clone()) };

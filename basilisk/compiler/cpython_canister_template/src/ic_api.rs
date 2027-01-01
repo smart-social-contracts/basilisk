@@ -937,13 +937,16 @@ unsafe fn resolve_timer_callback(callback: &PyObjectRef) -> String {
     gen_name
 }
 
-fn run_timer(func_name: &str, running: Running) {
+fn run_timer(func_name: &str, running: Running, once: bool) {
     let func_name = func_name.to_string();
     if running.begin() {
         ic_cdk::spawn(async move {
-            message_limits::save_counts(&running.call()).await;
-            if let Some(generator) = start_timer(&func_name, &running) {
-                crate::drive_generator(generator, &func_name, None, running.call()).await;
+            if message_limits::save_counts(&running.call()).await {
+                if let Some(generator) = start_timer(&func_name, &running) {
+                    crate::drive_generator(generator, &func_name, None, running.call()).await;
+                }
+            } else if once {
+                set_timer_once(60, func_name, running.another());
             }
             running.end();
         });
@@ -956,6 +959,13 @@ fn run_timer(func_name: &str, running: Running) {
         }),
         None => running.end(),
     }
+}
+
+fn set_timer_once(delay_secs: u64, func_name: String, running: Running) -> ic_cdk_timers::TimerId {
+    if delay_secs <= 60 {
+        running.wait();
+    }
+    ic_cdk_timers::set_timer(std::time::Duration::from_secs(delay_secs), move || run_timer(&func_name, running, true))
 }
 
 fn start_timer(func_name: &str, running: &Running) -> Option<PyObjectRef> {
@@ -998,12 +1008,7 @@ unsafe extern "C" fn ic_set_timer(
 
     let func_name = resolve_timer_callback(&callback);
 
-    let delay = std::time::Duration::from_secs(delay_secs);
-    let running = Running::own_work(&message_limits::current(), true);
-    if delay_secs <= 60 {
-        running.wait();
-    }
-    let timer_id = ic_cdk_timers::set_timer(delay, move || run_timer(&func_name, running));
+    let timer_id = set_timer_once(delay_secs, func_name, Running::own_work(&message_limits::current(), true));
 
     // Return timer_id as int
     let id_val = timer_id.data().as_ffi() as u64;
@@ -1039,7 +1044,7 @@ unsafe extern "C" fn ic_set_timer_interval(
     let interval = std::time::Duration::from_secs(interval_secs);
     let parent = message_limits::current();
     let timer_id = ic_cdk_timers::set_timer_interval(interval, move || {
-        run_timer(&func_name, Running::own_work(&parent, true))
+        run_timer(&func_name, Running::own_work(&parent, true), false)
     });
 
     let id_val = timer_id.data().as_ffi() as u64;

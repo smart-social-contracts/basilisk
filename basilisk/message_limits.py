@@ -125,7 +125,7 @@ class Meter:
         """What the system holds back for open calls is a multiple of `held`, and no crash costs as much."""
         levels = [level for _, level in self.crashes[1:]] + [balance + self.paid]
         for (who, before), after in zip(self.crashes, levels):
-            lost = (before - after) % self.held
+            lost = (before - after) % (self.held or 1)
             self.count(who, (lost if lost < MOST * self.scale else 0) + int(LOOK * self.scale))
         self.crashes = []
 

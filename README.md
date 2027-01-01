@@ -117,11 +117,13 @@ def ask(question: text) -> text: ...
 `limits(tc_strangers_per_day=0.2, tc_strangers_per_hour=…)` sets the shared limit; an hour's share is a tenth of the day's unless you set it. Every amount can also be a function, read at each call.
 
 - Controllers may always call, without a limit. A canister that calls itself needs `allow` or `strangers` like anybody else.
-- Queries stay open to everybody. Sent as an update, or called by another canister, a query costs the canister and is not counted: `@query(allow=…)` says who may do that. Without it, controllers may send it as an update and every canister may call it, so give `allow` to the queries that work long. One that runs in the same moment as a crash may be counted for the caller who crashed.
+- Queries stay open to everybody. Sent as an update, or called by another canister, a query costs the canister and is not counted: `@query(allow=…)` says who may do that. Without it, controllers may send it as an update and every canister may call it, so give `allow` to the queries that work long.
 - A call counts with its work, its bytes, its calls to other canisters, one-way ones included, and its timers.
 - A call with a limit first saves its count, by an empty call of the canister to itself, then runs. So a call that crashes still counts for its caller, and messages sent together stop at the limit. It costs about 17 million cycles more, and other calls may run in between. Callers without a limit skip this, except right after a crash.
 - While a call waits for another canister, or a timer for its turn within the next minute, 2 billion cycles are reserved for it, or what the costliest one of its method took.
-- While a count is being saved, the system holds back about 42 billion cycles. Each trillion above the freezing limit is enough for about 23 such calls at once; more are refused, and their callers can try again.
+- What a crash cost is read from the canister's balance right after it. A query from another canister or a top-up in that same moment can change the result.
+- When a call sends cycles to another canister, what comes back is no longer counted, unless the call then crashes. So send only what is needed, and catch errors after the answer.
+- While a count is being saved, the system holds back about 42 billion cycles. Each trillion above the freezing limit is enough for about 23 such calls at once; more are refused, and their callers can try again. A timer that finds no room is tried again after a minute, an interval at its next turn.
 - In an async method, don't make calls in a `finally` block: the system forbids them after a crash, and that crash is then not counted.
 - Arguments that nobody pays for reading are limited: `allow` can read at most 100 values, lists and records included.
 - Calls from other canisters are checked in the method only, so refusing them is not free; a canister that sent cycles along pays for its refusal.

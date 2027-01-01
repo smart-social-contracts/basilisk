@@ -257,6 +257,14 @@ def test_a_balance_that_grew_after_a_crash_is_not_a_cost(ic):
     assert limits.meter.callers[ANN] == limits._fees(100) + limits.LOOK
 
 
+def test_a_crash_where_cycles_cost_nothing(ic):
+    declare("crash", MEMBERS)
+    ic.who = ANN
+    limits.admit("crash", 100, (), ic.balance, 0, 0).end(True, ic.balance)
+    assert not isinstance(limits.admit("crash", 100, (), ic.balance, 0, 0), str)
+    assert (limits.meter.crashes, limits.meter.callers) == ([], {ANN: 0})
+
+
 def test_a_loss_without_a_crash_is_nobodys(ic):
     declare("ask", basilisk.update(strangers=True))
     run(ic, "ask")
