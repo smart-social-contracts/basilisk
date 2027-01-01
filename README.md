@@ -123,7 +123,7 @@ def ask(question: text) -> text: ...
 - While a call waits for another canister, or a timer for its turn within the next minute, 2 billion cycles are reserved for it, or what the costliest one of its method took.
 - What a crash cost is read from the canister's balance right after it. A query from another canister or a top-up in that same moment can change the result.
 - When a call sends cycles to another canister, what comes back is no longer counted, unless the call then crashes. So send only what is needed, and catch errors after the answer.
-- While a count is being saved, the system holds back about 42 billion cycles. Each trillion above the freezing limit is enough for about 23 such calls at once; more are refused, and their callers can try again. A timer that finds no room is tried again after a minute, an interval at its next turn.
+- While a count is being saved, the system holds back about 42 billion cycles. Each trillion above the freezing limit is enough for about 23 such calls at once; more are refused, and their callers can try again. A timer that finds no room is tried again after a minute and can no longer be cleared; an interval is tried at its next turn.
 - In an async method, don't make calls in a `finally` block: the system forbids them after a crash, and that crash is then not counted.
 - Arguments that nobody pays for reading are limited: `allow` can read at most 100 values, lists and records included.
 - Calls from other canisters are checked in the method only, so refusing them is not free; a canister that sent cycles along pays for its refusal.
