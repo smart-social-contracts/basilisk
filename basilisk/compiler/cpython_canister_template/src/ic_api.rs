@@ -3,7 +3,7 @@
 //! Each function is a CPython C-API method (PyCFunction) that wraps an IC system call.
 //! These are identical for every canister.
 
-use crate::message_limits;
+use crate::message_limits::{self, Running};
 use basilisk_cpython::ffi;
 use basilisk_cpython::PyObjectRef;
 use slotmap::Key as _SlotMapKey;
@@ -173,8 +173,7 @@ unsafe extern "C" fn ic_arg_data_raw(
     _self: *mut ffi::PyObject,
     _args: *mut ffi::PyObject,
 ) -> *mut ffi::PyObject {
-    let data = ic_cdk::api::call::arg_data_raw();
-    match PyObjectRef::from_bytes(&data) {
+    match PyObjectRef::from_bytes(&message_limits::arguments()) {
         Ok(obj) => obj.into_ptr(),
         Err(_) => core::ptr::null_mut(),
     }
@@ -184,8 +183,7 @@ unsafe extern "C" fn ic_arg_data_raw_size(
     _self: *mut ffi::PyObject,
     _args: *mut ffi::PyObject,
 ) -> *mut ffi::PyObject {
-    let size = ic_cdk::api::call::arg_data_raw_size();
-    match PyObjectRef::from_u64(size as u64) {
+    match PyObjectRef::from_u64(message_limits::arguments().len() as u64) {
         Ok(obj) => obj.into_ptr(),
         Err(_) => core::ptr::null_mut(),
     }
@@ -939,10 +937,9 @@ unsafe fn resolve_timer_callback(callback: &PyObjectRef) -> String {
     gen_name
 }
 
-/// Runs a timer's callback; its cost is counted on the call that set the timer.
-fn run_timer(func_name: &str, parent: &PyObjectRef) {
-    let call = Some(message_limits::timer(parent));
-    unsafe { message_limits::CURRENT_CALL = call.clone() };
+/// Runs a timer's callback and counts its cost.
+fn run_timer(func_name: &str, running: Running) {
+    unsafe { message_limits::CURRENT_CALL = running.call() };
     let interpreter = unsafe { crate::INTERPRETER_OPTION.as_mut() }
         .expect("SystemError: missing python interpreter");
     let py_func = interpreter.get_global(func_name)
@@ -954,17 +951,16 @@ fn run_timer(func_name: &str, parent: &PyObjectRef) {
         Ok(result) if result.has_attr("send") => {
             let cb_name = func_name.to_string();
             ic_cdk::spawn(async move {
-                let _ = crate::drive_generator(result, &cb_name, None, call.clone()).await;
-                message_limits::charge(&call, 0);
+                let _ = crate::drive_generator(result, &cb_name, None, running.call()).await;
+                running.end();
             });
-            return;
         }
-        Ok(_) => {}
+        Ok(_) => running.end(),
         Err(e) => {
             ic_cdk::println!("Timer callback '{}' error: {}", func_name, e.to_rust_err_string());
+            running.end();
         }
     }
-    message_limits::charge(&call, 0);
 }
 
 /// ic.set_timer(delay_secs, callback) -> timer_id
@@ -991,8 +987,8 @@ unsafe extern "C" fn ic_set_timer(
     let func_name = resolve_timer_callback(&callback);
 
     let delay = std::time::Duration::from_secs(delay_secs);
-    let parent = message_limits::current();
-    let timer_id = ic_cdk_timers::set_timer(delay, move || run_timer(&func_name, &parent));
+    let running = Running::own_work(&message_limits::current(), true).wait();
+    let timer_id = ic_cdk_timers::set_timer(delay, move || run_timer(&func_name, running));
 
     // Return timer_id as int
     let id_val = timer_id.data().as_ffi() as u64;
@@ -1027,7 +1023,9 @@ unsafe extern "C" fn ic_set_timer_interval(
 
     let interval = std::time::Duration::from_secs(interval_secs);
     let parent = message_limits::current();
-    let timer_id = ic_cdk_timers::set_timer_interval(interval, move || run_timer(&func_name, &parent));
+    let timer_id = ic_cdk_timers::set_timer_interval(interval, move || {
+        run_timer(&func_name, Running::own_work(&parent, true))
+    });
 
     let id_val = timer_id.data().as_ffi() as u64;
     match PyObjectRef::from_u64(id_val) {
@@ -1149,7 +1147,7 @@ unsafe extern "C" fn ic_notify_raw(
     };
 
     // Call ic_cdk notify_raw
-    let result = ic_cdk::api::call::notify_raw(principal, &method, &args_raw, cycles);
+    let result = message_limits::notify_raw(principal, &method, &args_raw, cycles);
 
     // Build result dict: {"Ok": None} or {"Err": <rejection_code_str>}
     let dict = basilisk_cpython::PyDict::new().unwrap_or_else(|e| {
@@ -1229,7 +1227,7 @@ unsafe extern "C" fn ic_notify_service_call(
     let args_raw = crate::method_dispatch::encode_service_call_args(&service_call);
 
     // Send notification
-    let result = ic_cdk::api::call::notify_raw(principal, &method_name, &args_raw, payment);
+    let result = message_limits::notify_raw(principal, &method_name, &args_raw, payment);
 
     // Build result dict
     let dict = basilisk_cpython::PyDict::new().unwrap_or_else(|e| {

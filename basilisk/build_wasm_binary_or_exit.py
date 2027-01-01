@@ -103,6 +103,10 @@ def build_with_template(
             sys.exit(1)
         print(red("Template wasm not found. Building from source..."))
         template_wasm_path = build_template_from_source(paths, cargo_env, verbose)
+    with open(template_wasm_path, "rb") as f:
+        if b"_basilisk_limits" not in f.read():
+            print(red(f"{template_wasm_path} is an older template: it would ignore who may call an @update."))
+            sys.exit(1)
 
     # 2. Read the user's Python source
     python_source = read_python_source(paths)

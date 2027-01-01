@@ -40,7 +40,9 @@ def stranger(method, args="()"):
 
 
 def counted():
-    return int(re.search(r'"(\d+)', icp("canister", "call", EXAMPLE, "counted", "()", "--query").stdout)[1])
+    """What strangers used today and this hour, what left the balance without a count, and what members used."""
+    answer = icp("canister", "call", EXAMPLE, "counted", "()", "--query").stdout
+    return [int(number) for number in re.search(r'"(.*)"', answer)[1].split()]
 
 
 @pytest.mark.parametrize("method, args, why", [
@@ -65,13 +67,30 @@ def test_who_is_let_in_is_answered(canister):
     ("open_work", "(1_000_000 : nat64)", "333332833333500000"),
     ("open_call", '(principal "aaaaa-aa", "raw_rand", 0 : nat64)', "answered"),
     ("open_timer", "(1_000_000 : nat64)", "set"),
+    ("open_notify", '(principal "aaaaa-aa", "raw_rand", 0 : nat64)', "Ok"),
 ])
 def test_what_strangers_cost_is_counted(canister, method, args, answer):
-    before, balance = counted(), cycles()
+    before, balance = counted()[0], cycles()
     assert answer in stranger(method, args).replace("_", "")
-    if method == "open_timer":
-        time.sleep(10)  # the timer runs, and the system gives back what it held for it
-    assert counted() - before == pytest.approx(balance - cycles(), rel=0.1, abs=3 * STATUS)
+    if method in ("open_timer", "open_notify"):
+        time.sleep(10)  # the work ends, and the system gives back what it held for it
+    assert counted()[0] - before == pytest.approx(balance - cycles(), rel=0.1, abs=3 * STATUS)
+
+
+def test_a_crash_is_charged_to_its_caller_once_much_is_missing(canister):
+    small, large = "(10 : nat64)", "(4_000_000 : nat64)"
+    principal = icp("identity", "principal", "--identity", STRANGER).stdout.strip()
+    call_canister(canister, "add_member", f'("{principal}")', example_dir=EXAMPLE_DIR)
+    assert "crashed" in stranger("open_crash", large)
+    assert "285" in stranger("open_work", small)
+    before = counted()
+    assert before[2] > 10**10
+    assert "crashed" in stranger("member_crash", large)
+    assert "285" in stranger("open_work", small)
+    after = counted()
+    assert after[3] - before[3] > 10**10
+    assert after[0] - before[0] < 10**9
+    assert "285" in stranger("member_work", small)
 
 
 def test_strangers_wait_once_their_limit_is_used_up(canister):

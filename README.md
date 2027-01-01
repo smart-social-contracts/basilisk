@@ -108,17 +108,19 @@ def ask(question: text) -> text: ...
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `allow` | none | Function that says who may call. It reads `ic.caller()`, or the method's first arguments if it takes any. An error means no. |
+| `allow` | none | A plain function that returns `True` for whom it lets in. It reads `ic.caller()`, or the method's first arguments if it takes any. Any other answer, or an error, means no. |
 | `strangers` | `False` | Let in everybody else too, under the limit that all strangers share. |
-| `max_bytes` | 4,000 | Largest argument. |
+| `max_bytes` | 4,000 | Most bytes that all arguments together may take, encoded. |
 | `tc_per_caller_per_day` | none | What one allowed caller may spend a day, in trillions of cycles. |
 | `guard` | none | Runs in the method, after these checks. |
 
 `limits(tc_strangers_per_day=0.2, tc_strangers_per_hour=…)` sets the shared limit; an hour's share is a tenth of the day's unless you set it. Every amount can also be a function, read at each call.
 
-- Controllers may always call, without a limit. `@query(allow=…)` says who may send a query as an update; queries themselves stay open to everybody.
-- A call counts with its work, its bytes, its calls to other canisters and its timers. What a call that crashed cost is found in the balance and counts for the strangers.
-- Calls from other canisters are checked in the method only, so refusing them is not free.
+- Controllers may always call, without a limit. A canister that calls itself needs `allow` or `strangers` like anybody else.
+- Queries stay open to everybody. Sent as an update, or called by another canister, a query costs the canister and is not counted: `@query(allow=…)` says who may do that. Without it, controllers may send it as an update and every canister may call it, so give `allow` to the queries that work long.
+- A call counts with its work, its bytes, its calls to other canisters, one-way ones included, and its timers. While it waits, what it may still cost is reserved, so messages sent together stay near the limit.
+- A call that crashes before it first waits takes its own count back. Once 0.01 T are missing from the balance that day, the calls of everybody with a limit begin with a short wait, and a crash is charged to its caller. Costs that no call causes, such as a compute allocation, only bring that wait.
+- Calls from other canisters are checked in the method only, so refusing them is not free; a canister that sent cycles along pays for its refusal.
 - Counts are kept in memory: an upgrade starts them again.
 - Your own `@inspect_message` runs after these checks and can only refuse more.
 

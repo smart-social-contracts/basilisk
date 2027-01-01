@@ -131,7 +131,7 @@ fn heartbeat() {
 
 #[ic_cdk_macros::inspect_message]
 fn inspect_message() {
-    if let Err(refusal) = inspect_limits() {
+    if let Err(refusal) = check_limits(&ic_cdk::api::call::method_name(), false) {
         ic_cdk::trap(&refusal);
     }
     // The canister's own @inspect_message, if there is one, decides after the limits of @update.

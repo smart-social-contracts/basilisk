@@ -36,6 +36,12 @@ def member_work(rounds: nat64) -> nat64:
     return work(rounds)
 
 
+@update(allow=is_member, tc_per_caller_per_day=lambda: amounts["caller"])
+def member_crash(rounds: nat64) -> nat64:
+    work(rounds)
+    raise ValueError("crashed")
+
+
 @update(allow=knows_code, max_bytes=100)
 def join(code: text, name: text) -> text:
     return f"welcome {name}"
@@ -70,6 +76,11 @@ def open_timer(rounds: nat64) -> text:
     return "set"
 
 
+@update(strangers=True)
+def open_notify(target: Principal, method: text, payment: nat64) -> text:
+    return str(ic.notify_raw(target, method, ic.candid_encode("()"), payment))
+
+
 @query
 def read() -> text:
     return "read"
@@ -82,4 +93,5 @@ def member_read() -> text:
 
 @query
 def counted() -> text:
-    return f"{meter.today} {meter.this_hour} {meter.lost} {sum(meter.callers.values())}"
+    members_used = sum(meter.callers.values())
+    return f"{meter.today} {meter.this_hour} {meter.missing} {members_used} {sum(meter.reserved.values())}"
