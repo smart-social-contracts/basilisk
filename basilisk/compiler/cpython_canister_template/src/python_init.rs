@@ -8,6 +8,8 @@
 /// Must run BEFORE the basilisk shim which depends on `import json`.
 const FROZEN_STDLIB_PREAMBLE: &str = include_str!("../../../frozen_stdlib_preamble.py");
 
+const MESSAGE_LIMITS: &str = include_str!("../../../message_limits.py");
+
 /// Full CPython initialization: interpreter + IC module + basilisk shim + user code.
 pub fn cpython_full_init(python_code: &str) {
     let interpreter = basilisk_cpython::Interpreter::initialize().unwrap_or_else(|e| {
@@ -71,6 +73,19 @@ pub fn cpython_full_init(python_code: &str) {
         .unwrap_or_else(|e| {
             panic!("Failed to run basilisk shim: {}", e.to_rust_err_string())
         });
+
+    basilisk_cpython::PyObjectRef::from_str(MESSAGE_LIMITS)
+        .and_then(|source| interpreter.set_global("_limits_source", source))
+        .and_then(|_| {
+            interpreter.run_code_string(
+                "_basilisk_limits = _sys.modules['basilisk.message_limits'] = type(_sys)('basilisk.message_limits')\n\
+                 exec(compile(_limits_source, 'basilisk/message_limits.py', 'exec'), _basilisk_limits.__dict__)\n\
+                 del _limits_source\n\
+                 for _n in ('query', 'update', 'composite_query', 'limits'):\n\
+                 \x20\x20\x20\x20setattr(_mod, _n, getattr(_basilisk_limits, _n))\n",
+            )
+        })
+        .unwrap_or_else(|e| panic!("Failed to run message_limits.py: {}", e.to_rust_err_string()));
 
     // Now that Service is defined, fix up management_canister / Ledger stubs
     // that were registered by the frozen preamble before Service existed.
@@ -252,14 +267,11 @@ _mod.Stable64GrowResult = int
 def _dec(_func=None, **kw):
     def _w(f): return f
     return _w(_func) if _func else _w
-_mod.query = _dec
-_mod.update = _dec
 _mod.init = lambda f: f
 _mod.heartbeat = _dec
 _mod.pre_upgrade = _dec
 _mod.post_upgrade = lambda f: f
 _mod.inspect_message = _dec
-_mod.composite_query = _dec
 _mod.canister = lambda c: c
 _mod.service_method = lambda f: f
 _mod.service_query = lambda f: f

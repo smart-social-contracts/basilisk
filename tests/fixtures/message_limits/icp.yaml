@@ -1,0 +1,16 @@
+canisters:
+  - name: message_limits
+    build:
+      steps:
+        - type: script
+          commands:
+            - CANISTER_CANDID_PATH=.basilisk/message_limits/message_limits.did python3 -m basilisk message_limits src/main.py
+            - cp .basilisk/message_limits/message_limits.wasm "$ICP_WASM_OUTPUT_PATH"
+
+# Non-default gateway port so test networks can coexist with other
+# icp-cli projects running on this host (port 8000 is first-come-first-served).
+networks:
+  - name: local
+    mode: managed
+    gateway:
+      port: 8010

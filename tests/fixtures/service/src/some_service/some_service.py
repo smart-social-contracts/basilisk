@@ -6,11 +6,11 @@ def query1() -> bool:
     return True
 
 
-@update
+@update(strangers=True)
 def update1() -> str:
     return 'SomeService update1'
 
 
-@update
+@update(strangers=True)
 def echo_text(payload: text) -> text:
     return payload

@@ -78,6 +78,61 @@ Alternatively, you can install Basilisk directly: `pip install ic-basilisk`
 └─────────────────────────────────────────────────────────┘
 ```
 
+## Who May Call an Update
+
+Every update costs the canister cycles, whoever sends it. So `@update` says who may call, how large the message may be and what it may cost. A message that is refused before it is accepted costs nothing.
+
+```python
+from basilisk import ic, limits, text, update
+
+limits(tc_strangers_per_day=0.2)
+
+def is_member():
+    return str(ic.caller()) in members
+
+def is_invited(code):
+    return code in invite_codes
+
+@update                                                 # controllers only
+def add_member(principal: text) -> text: ...
+
+@update(allow=is_member, tc_per_caller_per_day=0.05)    # members, each up to 0.05 T cycles a day
+def post(message: text) -> text: ...
+
+@update(allow=is_invited, max_bytes=200)                # whoever sends a right code
+def join(code: text, name: text) -> text: ...
+
+@update(strangers=True)                                 # everybody, under one shared limit
+def ask(question: text) -> text: ...
+```
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `allow` | none | A plain function that returns `True` for whom it lets in. It reads `ic.caller()`, or the method's first arguments if it takes any. It must not change anything, because it is asked more than once. Any other answer, or an error, means no. |
+| `strangers` | `False` | Let in everybody else too, under the limit that all strangers share. |
+| `max_bytes` | 4,000 | Most bytes that all arguments together may take, encoded. |
+| `tc_per_caller_per_day` | none | What one allowed caller may spend a day, in trillions of cycles. |
+| `guard` | none | Runs in the method, after these checks. |
+
+`limits(tc_strangers_per_day=0.2, tc_strangers_per_hour=…)` sets the shared limit; an hour's share is a tenth of the day's unless you set it. Every amount can also be a function, read at each call.
+
+- Controllers may always call, without a limit. A canister that calls itself needs `allow` or `strangers` like anybody else.
+- Queries stay open to everybody. Sent as an update, or called by another canister, a query costs the canister and is not counted: `@query(allow=…)` says who may do that. Without it, controllers may send it as an update and every canister may call it, so give `allow` to the queries that work long.
+- A call counts with its work, its bytes, its calls to other canisters, one-way ones included, and its timers.
+- A call with a limit first saves its count, by an empty call of the canister to itself, then runs. So a call that crashes still counts for its caller, and messages sent together stop at the limit. It costs about 17 million cycles more, and other calls may run in between. Callers without a limit skip this, except right after a crash.
+- While a call waits for another canister, or a timer for its turn within the next minute, 2 billion cycles are reserved for it, or what the costliest one of its method took.
+- What a crash cost is read from the canister's balance right after it. A query from another canister or a top-up in that same moment can change the result.
+- When a call sends cycles to another canister, what comes back is no longer counted, unless the call then crashes. So send only what is needed, and catch errors after the answer.
+- While a count is being saved, the system holds back about 42 billion cycles. Each trillion above the freezing limit is enough for about 23 such calls at once; more are refused, and their callers can try again. A timer that finds no room is tried again after a minute and can no longer be cleared; an interval is tried at its next turn.
+- In an async method, don't make calls in a `finally` block: the system forbids them after a crash, and that crash is then not counted.
+- Arguments that nobody pays for reading are limited: `allow` can read at most 100 values, lists and records included.
+- Calls from other canisters are checked in the method only, so refusing them is not free; a canister that sent cycles along pays for its refusal.
+- Counts are kept in memory: an upgrade starts them again.
+- **Stop the canister before every upgrade**, so that calls in progress can finish: a call with a limit is always waiting for its own saved count at first, and an upgrade breaks calls that wait.
+- Your own `@inspect_message` runs after these checks and can only refuse more.
+
+**Upgrading from 0.17 or earlier:** a bare `@update` was open to everybody and is now for controllers only. Give each method that others call an `allow` or `strangers=True`, and `max_bytes` if it takes more than 4,000 bytes.
+
 ## Built-in AI/Agent Endpoints
 
 Basilisk can auto-inject standardized `__shell__` and `__browse__` endpoints into your canister at build time. Enable them with a single line:

@@ -9,8 +9,12 @@
 //! 5. Converts the Python return value back to an IDLValue
 //! 6. Encodes and replies with raw Candid bytes
 
+use crate::message_limits::{self, Running};
+use basilisk_cpython::PyObjectRef;
 use crate::wasm_data::{MethodInfo, METHOD_METADATA, TYPE_DEFS, LIFECYCLE};
 use std::collections::HashMap;
+
+const EARLY_VALUES: usize = 100;
 
 /// Call a user-defined lifecycle hook (init, post_upgrade, pre_upgrade, etc.).
 /// Reads the lifecycle metadata from LIFECYCLE global, decodes any Candid init args,
@@ -30,6 +34,8 @@ pub fn call_lifecycle_hook(hook_name: &str) {
     let function_name = &hook_info.name;
 
     ensure_cpython_initialized();
+    let running = Running::own_work(&PyObjectRef::none(), false);
+    unsafe { message_limits::CURRENT_CALL = running.call() };
     let interpreter = unsafe { crate::INTERPRETER_OPTION.as_mut() }
         .unwrap_or_else(|| {
             ic_cdk::trap("SystemError: missing python interpreter");
@@ -75,8 +81,11 @@ pub fn call_lifecycle_hook(hook_name: &str) {
     if py_result.has_attr("send") {
         let func_name = function_name.clone();
         ic_cdk::spawn(async move {
-            drive_generator(py_result, &func_name, None).await;
+            drive_generator(py_result, &func_name, None, running.call()).await;
+            running.end();
         });
+    } else {
+        running.end();
     }
 }
 
@@ -104,8 +113,15 @@ pub fn call_python_function(func_name: &str) {
 /// Execute a guard function before the main method.
 /// Guard functions return a dict: {"Ok": None} to allow, {"Err": "message"} to reject.
 /// If the guard throws an exception, the call is rejected with the exception message.
-fn execute_guard(guard_name: &str) {
-    ensure_cpython_initialized();
+fn execute_guard(method_info: &MethodInfo) {
+    let Some(guard_name) = &method_info.guard else { return };
+    if guard_name == "guard_against_non_controllers" {
+        // Built-in guard: use efficient Rust-level is_controller check
+        if !ic_cdk::api::is_controller(&ic_cdk::api::caller()) {
+            ic_cdk::trap("Not Authorized: only controllers of this canister may call this method");
+        }
+        return;
+    }
     let interpreter = unsafe { crate::INTERPRETER_OPTION.as_mut() }
         .unwrap_or_else(|| {
             ic_cdk::trap("SystemError: missing python interpreter");
@@ -194,9 +210,64 @@ fn execute_guard(guard_name: &str) {
     ));
 }
 
+pub fn check_limits(name: &str) -> Result<(), String> {
+    unsafe { message_limits::CURRENT_CALL = None };
+    let wanted = message_limits::read_arguments(name)?;
+    let methods = unsafe { METHOD_METADATA.as_ref() }.into_iter().flatten();
+    let args = methods.filter(|m| m.name == name).map(|m| decode_early(m, wanted)).next();
+    message_limits::admit(name, args.unwrap_or_else(|| args_tuple(Vec::new()))).map(|_| ())
+}
+
+/// For arguments that nobody pays for reading: a few bytes can describe millions of values.
+fn quota(bytes: &[u8]) -> candid::DecoderConfig {
+    let mut quota = candid::DecoderConfig::new();
+    quota.set_skipping_quota(1_000 + 40 * bytes.len());
+    quota
+}
+
+fn decode_early(method_info: &MethodInfo, wanted: usize) -> PyObjectRef {
+    if wanted == 0 {
+        return args_tuple(Vec::new());
+    }
+    let bytes = ic_cdk::api::call::arg_data_raw();
+    let mut args = decode_candid_args(&bytes, &quota(&bytes));
+    args.args.truncate(wanted);
+    if args.args.iter().map(count_values).sum::<usize>() > EARLY_VALUES {
+        ic_cdk::trap(&format!("Too many values in the first arguments of {}.", method_info.name));
+    }
+    args_tuple(candid_args_to_python(args, &method_info.params))
+}
+
+fn count_values(value: &candid::IDLValue) -> usize {
+    use candid::IDLValue::*;
+    1 + match value {
+        Opt(inner) => count_values(inner),
+        Vec(items) => items.iter().map(count_values).sum(),
+        Record(fields) => fields.iter().map(|field| count_values(&field.val)).sum(),
+        Variant(variant) => count_values(&variant.0.val),
+        _ => 0,
+    }
+}
+
+fn decode_args(method_info: &MethodInfo, bytes: &[u8], quota: &candid::DecoderConfig) -> PyObjectRef {
+    // No arguments expected — common case for simple queries
+    if bytes.len() <= 6 && method_info.params.is_empty() {
+        return args_tuple(Vec::new());
+    }
+    args_tuple(candid_args_to_python(decode_candid_args(bytes, quota), &method_info.params))
+}
+
+fn args_tuple(args: Vec<PyObjectRef>) -> PyObjectRef {
+    basilisk_cpython::PyTuple::new(args)
+        .unwrap_or_else(|e| {
+            ic_cdk::trap(&format!("Failed to create args tuple: {}", e.to_rust_err_string()));
+        })
+        .into_object()
+}
+
 /// Main entry point for canister method execution.
 /// Called by execute_query_method / execute_update_method from lib.rs.
-pub fn execute_canister_method(method_index: i32, _is_update: bool) {
+pub fn execute_canister_method(method_index: i32, is_update: bool) {
     let method_info = unsafe {
         METHOD_METADATA
             .as_ref()
@@ -205,34 +276,64 @@ pub fn execute_canister_method(method_index: i32, _is_update: bool) {
                 ic_cdk::trap(&format!("Invalid method index: {}", method_index));
             })
     };
+    ensure_cpython_initialized();
+    unsafe { message_limits::CURRENT_CALL = None };
+    let name = &method_info.name;
 
-    let function_name = &method_info.name;
-
-    // Execute guard function if present
-    if let Some(guard_name) = &method_info.guard {
-        if guard_name == "guard_against_non_controllers" {
-            // Built-in guard: use efficient Rust-level is_controller check
-            if !ic_cdk::api::is_controller(&ic_cdk::api::caller()) {
-                ic_cdk::trap("Not Authorized: only controllers of this canister may call this method");
+    if !is_update {
+        let bytes = ic_cdk::api::call::arg_data_raw();
+        let mut reading = candid::DecoderConfig::new();
+        if ic_cdk::api::in_replicated_execution() {
+            if let Err(refusal) = check_limits(name) {
+                return message_limits::refuse(&refusal);
             }
-        } else {
-            execute_guard(guard_name);
+            reading = quota(&bytes);
         }
+        execute_guard(method_info);
+        if let Some(generator) = start_method(method_info, decode_args(method_info, &bytes, &reading)) {
+            ic_cdk::spawn(finish_method(method_info, generator, None));
+        }
+        return;
     }
 
-    // Get raw Candid argument bytes from the IC message
-    let arg_bytes = ic_cdk::api::call::arg_data_raw();
-
-    // Decode Candid arguments dynamically
-    let args = if arg_bytes.len() <= 6 && method_info.params.is_empty() {
-        // No arguments expected — common case for simple queries
-        Vec::new()
-    } else {
-        decode_candid_args_to_python(&arg_bytes, &method_info.params)
+    let (args, call) = match message_limits::read_arguments(name).and_then(|wanted| {
+        let args = decode_early(method_info, wanted);
+        message_limits::admit(name, args.clone()).map(|call| (args, call))
+    }) {
+        Ok(admitted) => admitted,
+        Err(refusal) => return message_limits::refuse(&refusal),
     };
+    let running = Running::new(call.clone());
+    let bytes = ic_cdk::api::call::arg_data_raw();
+    let decode = move |bytes: &[u8]| decode_args(method_info, bytes, &candid::DecoderConfig::new());
 
-    // Call the Python function
-    ensure_cpython_initialized();
+    if message_limits::saves(&call) {
+        ic_cdk::spawn(async move {
+            if let Err(refusal) = message_limits::start(&call, args, &bytes).await {
+                running.end();
+                return ic_cdk::api::call::reject(&refusal);
+            }
+            execute_guard(method_info);
+            if let Some(generator) = start_method(method_info, decode(&bytes)) {
+                finish_method(method_info, generator, running.call()).await;
+            }
+            running.end();
+        });
+        return;
+    }
+    unsafe { message_limits::CURRENT_CALL = Some(call) };
+    execute_guard(method_info);
+    match start_method(method_info, decode(&bytes)) {
+        Some(generator) => ic_cdk::spawn(async move {
+            finish_method(method_info, generator, running.call()).await;
+            running.end();
+        }),
+        None => running.end(),
+    }
+}
+
+fn start_method(method_info: &MethodInfo, args: PyObjectRef) -> Option<PyObjectRef> {
+    let function_name = &method_info.name;
 
     // Set current return type so ic.reply() can encode properly
     unsafe {
@@ -254,15 +355,8 @@ pub fn execute_canister_method(method_index: i32, _is_update: bool) {
             ));
         });
 
-    let args_tuple = basilisk_cpython::PyTuple::new(args).unwrap_or_else(|e| {
-        ic_cdk::trap(&format!(
-            "Failed to create args tuple: {}",
-            e.to_rust_err_string()
-        ));
-    });
-
     let py_result = py_func
-        .call(&args_tuple.into_object(), None)
+        .call(&args, None)
         .unwrap_or_else(|e| {
             ic_cdk::trap(&format!(
                 "Error calling '{}': {}",
@@ -271,44 +365,23 @@ pub fn execute_canister_method(method_index: i32, _is_update: bool) {
             ));
         });
 
-    // For async methods (generators), spawn the async driver
     if method_info.is_async {
-        let return_type = method_info.returns.clone();
-        let manual_reply = method_info.manual_reply;
-        let func_name = function_name.clone();
-        execute_async_generator(py_result, return_type, manual_reply, func_name);
-        return;
+        return Some(py_result);
     }
-
-    // For Manual[T] methods, the Python function already called ic.reply()
-    if method_info.manual_reply {
-        return;
-    }
-
-    // Encode result back to Candid and reply
-    let result_bytes = encode_python_to_candid(&py_result, &method_info.returns);
-    ic_cdk::api::call::reply_raw(&result_bytes);
+    reply(method_info, &py_result);
+    None
 }
 
-/// Drive a Python generator through async cross-canister calls.
-/// The generator yields `_ServiceCall` objects which we execute via `ic_cdk::api::call::call_raw`,
-/// and we send the results back via `gen.send(result)`. When the generator raises StopIteration,
-/// we extract the return value and reply.
-fn execute_async_generator(
-    generator: basilisk_cpython::PyObjectRef,
-    return_type: String,
-    manual_reply: bool,
-    func_name: String,
-) {
-    ic_cdk::spawn(async move {
-        let result = drive_generator(generator, &func_name, Some(return_type.clone())).await;
+async fn finish_method(method_info: &MethodInfo, generator: PyObjectRef, call: Option<PyObjectRef>) {
+    let result = drive_generator(generator, &method_info.name, Some(method_info.returns.clone()), call).await;
+    reply(method_info, &result);
+}
 
-        if manual_reply {
-            return;
-        }
-        let result_bytes = encode_python_to_candid(&result, &return_type);
-        ic_cdk::api::call::reply_raw(&result_bytes);
-    });
+fn reply(method_info: &MethodInfo, result: &PyObjectRef) {
+    // For Manual[T] methods, the Python function already called ic.reply()
+    if !method_info.manual_reply {
+        ic_cdk::api::call::reply_raw(&encode_python_to_candid(result, &method_info.returns));
+    }
 }
 
 /// Recursively drive a Python generator. Handles both _ServiceCall yields (IC calls)
@@ -323,6 +396,7 @@ pub fn drive_generator(
     generator: basilisk_cpython::PyObjectRef,
     func_name: &str,
     return_type: Option<String>,
+    call: Option<basilisk_cpython::PyObjectRef>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = basilisk_cpython::PyObjectRef> + 'static>> {
     let func_name = func_name.to_string();
     Box::pin(async move {
@@ -330,6 +404,7 @@ pub fn drive_generator(
         let mut send_value = basilisk_cpython::PyObjectRef::none();
 
         loop {
+            unsafe { message_limits::CURRENT_CALL = call.clone() };
             if let Some(return_type) = &return_type {
                 unsafe {
                     crate::CURRENT_RETURN_TYPE = Some(return_type.clone());
@@ -347,7 +422,7 @@ pub fn drive_generator(
                         let return_type_hint = yielded.get_attr("_return_candid_type")
                             .ok()
                             .and_then(|obj| if obj.is_none() { None } else { obj.extract_str().ok() });
-                        let call_result = perform_service_call(&yielded).await;
+                        let call_result = perform_service_call(&yielded, &call).await;
                         send_value = match call_result {
                             Ok(raw_bytes) => {
                                 let py_val = if return_raw {
@@ -377,7 +452,7 @@ pub fn drive_generator(
                         };
                     } else if yielded.has_attr("send") {
                         // It's a sub-generator — recursively drive it
-                        send_value = drive_generator(yielded, &func_name, return_type.clone()).await;
+                        send_value = drive_generator(yielded, &func_name, return_type.clone(), call.clone()).await;
                     } else {
                         // Unknown yielded type — pass it through as-is
                         send_value = yielded;
@@ -402,6 +477,7 @@ pub fn drive_generator(
 /// Extract fields from a Python _ServiceCall object and make an IC inter-canister call.
 async fn perform_service_call(
     service_call: &basilisk_cpython::PyObjectRef,
+    call: &Option<basilisk_cpython::PyObjectRef>,
 ) -> Result<Vec<u8>, (ic_cdk::api::call::RejectionCode, String)> {
     // Extract canister_principal — may be a plain string (from ic.call_raw)
     // or a Principal Python object with ._text attribute.
@@ -446,7 +522,7 @@ async fn perform_service_call(
     // The args field is a tuple of Python objects — encode them generically
     let args_raw = encode_service_call_args(service_call);
 
-    ic_cdk::api::call::call_raw(ic_principal, &method_name, &args_raw, payment).await
+    message_limits::call_raw(call, ic_principal, &method_name, &args_raw, payment).await
 }
 
 /// Encode the args from a _ServiceCall to Candid bytes.
@@ -642,10 +718,19 @@ fn decode_candid_args_to_python(
     arg_bytes: &[u8],
     params: &[crate::wasm_data::ParamInfo],
 ) -> Vec<basilisk_cpython::PyObjectRef> {
-    let idl_args = candid::IDLArgs::from_bytes(arg_bytes).unwrap_or_else(|e| {
-        ic_cdk::trap(&format!("Failed to decode Candid args: {}", e));
-    });
+    candid_args_to_python(decode_candid_args(arg_bytes, &candid::DecoderConfig::new()), params)
+}
 
+fn decode_candid_args(arg_bytes: &[u8], quota: &candid::DecoderConfig) -> candid::IDLArgs {
+    candid::IDLArgs::from_bytes_with_config(arg_bytes, quota).unwrap_or_else(|e| {
+        ic_cdk::trap(&format!("Failed to decode Candid args: {}", e));
+    })
+}
+
+fn candid_args_to_python(
+    idl_args: candid::IDLArgs,
+    params: &[crate::wasm_data::ParamInfo],
+) -> Vec<basilisk_cpython::PyObjectRef> {
     let type_defs = unsafe { TYPE_DEFS.as_ref() };
     let empty_map = HashMap::new();
     let type_defs = type_defs.unwrap_or(&empty_map);
@@ -788,7 +873,7 @@ fn idl_value_to_python_typed(
                     candid::types::Label::Id(id) | candid::types::Label::Unnamed(id) => Some(*id),
                     candid::types::Label::Named(name) => Some(candid_field_hash(name)),
                 }).collect();
-                field_defs = try_match_record_type_from_hashes(&field_ids, type_defs);
+                field_defs = type_index().and_then(|index| index.records.get(&sorted(field_ids))).cloned().unwrap_or_default();
             }
 
             // Build hash → (name, type) map for field-name resolution
@@ -838,7 +923,7 @@ fn idl_value_to_python_typed(
                         candid::types::Label::Id(id) | candid::types::Label::Unnamed(id) => {
                             if let Some((name, typ)) = hash_to_field.get(id) {
                                 (add_keyword_underscore(name), Some(typ.as_str()))
-                            } else if let Some(name) = reverse_field_hash(*id, type_defs) {
+                            } else if let Some(name) = reverse_field_hash(*id) {
                                 (add_keyword_underscore(&name), None)
                             } else {
                                 (format!("_{}", id), None)
@@ -887,7 +972,7 @@ fn idl_value_to_python_typed(
                 candid::types::Label::Id(id) | candid::types::Label::Unnamed(id) => {
                     if let Some((name, typ)) = hash_to_case.get(id) {
                         (add_keyword_underscore(name), Some(typ.clone()))
-                    } else if let Some(name) = reverse_field_hash(*id, type_defs) {
+                    } else if let Some(name) = reverse_field_hash(*id) {
                         (add_keyword_underscore(&name), None)
                     } else {
                         (format!("_{}", id), None)
@@ -1374,34 +1459,39 @@ fn is_tuple_record(fields: &[(String, String)]) -> bool {
     })
 }
 
-/// Try to find a matching record type from TYPE_DEFS by matching field hashes.
-/// Used when decoding cross-canister responses where the expected type is unknown.
-/// Returns parsed field definitions if a match is found.
-fn try_match_record_type_from_hashes(
-    field_ids: &[u32],
-    type_defs: &HashMap<String, String>,
-) -> Vec<(String, String)> {
-    if field_ids.is_empty() {
-        return Vec::new();
-    }
-    let mut target: Vec<u32> = field_ids.to_vec();
-    target.sort();
+pub struct TypeIndex {
+    names: HashMap<u32, String>,
+    records: HashMap<Vec<u32>, Vec<(String, String)>>,
+}
 
-    for (_name, def) in type_defs.iter() {
-        let resolved = def.trim();
-        if let Some(inner) = strip_compound_wrapper(resolved, "record") {
+pub static mut TYPE_INDEX: Option<TypeIndex> = None;
+
+pub fn index_types(type_defs: &HashMap<String, String>) -> TypeIndex {
+    let mut index = TypeIndex { names: HashMap::new(), records: HashMap::new() };
+    for name in WELL_KNOWN_FIELD_NAMES {
+        index.names.insert(candid_field_hash(name), name.to_string());
+    }
+    for def in type_defs.values() {
+        for kind in ["record", "variant"] {
+            let Some(inner) = strip_compound_wrapper(def.trim(), kind) else { continue };
             let fields = parse_fields(inner);
-            if fields.len() != target.len() {
-                continue;
-            }
-            let mut hashes: Vec<u32> = fields.iter().map(|(n, _)| candid_field_hash(n)).collect();
-            hashes.sort();
-            if hashes == target {
-                return fields;
+            let hashes: Vec<u32> = fields.iter().map(|(name, _)| candid_field_hash(name)).collect();
+            index.names.extend(hashes.iter().copied().zip(fields.iter().map(|(name, _)| name.clone())));
+            if kind == "record" {
+                index.records.insert(sorted(hashes), fields);
             }
         }
     }
-    Vec::new()
+    index
+}
+
+fn sorted(mut hashes: Vec<u32>) -> Vec<u32> {
+    hashes.sort();
+    hashes
+}
+
+fn type_index() -> Option<&'static TypeIndex> {
+    unsafe { TYPE_INDEX.as_ref() }
 }
 
 /// Try to find a matching variant type from TYPE_DEFS by matching case hashes.
@@ -1466,36 +1556,8 @@ const WELL_KNOWN_FIELD_NAMES: &[&str] = &[
     "id", "key", "token", "principal", "caller", "time", "source", "target",
 ];
 
-/// Try to reverse a Candid field hash to its original name.
-/// First checks TYPE_DEFS field names, then falls back to well-known names.
-fn reverse_field_hash(hash: u32, type_defs: &HashMap<String, String>) -> Option<String> {
-    // Check all field names from TYPE_DEFS
-    for (_name, def) in type_defs.iter() {
-        let resolved = def.trim();
-        // Check record fields
-        if let Some(inner) = strip_compound_wrapper(resolved, "record") {
-            for (field_name, _) in parse_fields(inner) {
-                if candid_field_hash(&field_name) == hash {
-                    return Some(field_name);
-                }
-            }
-        }
-        // Check variant cases
-        if let Some(inner) = strip_compound_wrapper(resolved, "variant") {
-            for (case_name, _) in parse_fields(inner) {
-                if candid_field_hash(&case_name) == hash {
-                    return Some(case_name);
-                }
-            }
-        }
-    }
-    // Check well-known field names
-    for &name in WELL_KNOWN_FIELD_NAMES {
-        if candid_field_hash(name) == hash {
-            return Some(name.to_string());
-        }
-    }
-    None
+fn reverse_field_hash(hash: u32) -> Option<String> {
+    type_index()?.names.get(&hash).cloned()
 }
 
 // ─── Python → Candid conversion ─────────────────────────────────────────────

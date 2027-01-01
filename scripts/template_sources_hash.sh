@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Print one SHA-256 over every committed file the canister template is built
-# from: the CPython patch set, the Rust crates, the polyfill, the preamble
+# from: the CPython patch set, the Rust crates, the polyfill, the Python
 # compiled into the template, and the workflow that pins the build tools.
 #
 # CI records this hash next to the template on the rolling cpython-wasm release.
@@ -14,6 +14,7 @@ SOURCES=(
     basilisk/compiler/cpython_canister_template
     basilisk/compiler/ic-wasi-polyfill-patched
     basilisk/frozen_stdlib_preamble.py
+    basilisk/message_limits.py
     .github/workflows/build-cpython-wasm.yml
 )
 

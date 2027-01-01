@@ -72,6 +72,14 @@ def _get_frozen_stdlib_preamble() -> str:
         return f.read() + "\n"
 
 
+def exit_if_template_ignores_limits(template_wasm_path: str, methods: list):
+    with open(template_wasm_path, "rb") as f:
+        knows_limits = b"_basilisk_limits" in f.read()
+    if not knows_limits and any(m["method_type"] == "update" for m in methods):
+        print(red(f"{template_wasm_path} is an older template: it would let everybody call every @update."))
+        sys.exit(1)
+
+
 def build_with_template(
     paths: Paths, canister_name: str, cargo_env: dict[str, str], verbose: bool
 ):
@@ -183,6 +191,8 @@ def build_with_template(
 
     # 3b. Inject __shell__ and __browse__ if opted in via __basilisk_features__.
     python_source = inject_builtin_endpoints(python_source, methods, verbose)
+
+    exit_if_template_ignores_limits(template_wasm_path, methods)
 
     # 3c. Inject automatic schema upgrade check into post_upgrade.
     # If ic_python_db is present, check_upgrade_compatibility() runs after the
@@ -536,7 +546,7 @@ def _bundle_all_modules(source_dir: str, entry_module: str) -> str:
             # Skip the top-level basilisk __init__ - provided by the Rust
             # BASILISK_PYTHON_SHIM.  Subpackages like basilisk.canisters are pure-Python
             # and must be bundled so canister code can import them.
-            if mod_name == "basilisk":
+            if mod_name in ("basilisk", "basilisk.message_limits"):
                 continue
 
             with open(filepath, "r") as f:

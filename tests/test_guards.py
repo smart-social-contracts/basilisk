@@ -127,12 +127,13 @@ class TestNonControllerRejection:
             capture_output=True, text=True,
         )
 
-    def _call_as_non_controller(self, canister, network, method, args="()"):
+    def _call_as_non_controller(self, canister, network, method, args="()", *options):
         """Call a canister method using the non-controller identity."""
         cmd = [
             "icp", "canister", "call", canister, method, args,
             "-n", network,
             "--identity", self.TEMP_IDENTITY,
+            *options,
         ]
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         return r
@@ -162,13 +163,13 @@ class TestNonControllerRejection:
 
     def test_non_controller_can_call_status(self, canister, network):
         """Unguarded endpoint should still work for non-controllers."""
-        r = self._call_as_non_controller(canister, network, "status")
+        r = self._call_as_non_controller(canister, network, "status", "()", "--query")
         assert r.returncode == 0
         assert "ok" in r.stdout.lower()
 
     def test_non_controller_can_call_whoami(self, canister, network):
         """Unguarded query endpoint should still work for non-controllers."""
-        r = self._call_as_non_controller(canister, network, "whoami")
+        r = self._call_as_non_controller(canister, network, "whoami", "()", "--query")
         assert r.returncode == 0
         # Should return the non-controller's principal (not empty/error)
         assert len(r.stdout.strip()) > 10

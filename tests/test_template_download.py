@@ -379,6 +379,17 @@ def test_an_explicit_template_that_does_not_exist_stops_the_build(monkeypatch, t
         build.find_template_wasm({"global_basilisk_version_dir": str(tmp_path)})
 
 
+def test_an_older_template_stops_the_build_of_a_canister_with_updates(tmp_path):
+    older, current = tmp_path / "older.wasm", tmp_path / "current.wasm"
+    older.write_bytes(b"\0asm")
+    current.write_bytes(b"\0asm _basilisk_limits")
+    update, query = {"method_type": "update"}, {"method_type": "query"}
+    build.exit_if_template_ignores_limits(str(older), [query])
+    build.exit_if_template_ignores_limits(str(current), [query, update])
+    with pytest.raises(SystemExit):
+        build.exit_if_template_ignores_limits(str(older), [query, update])
+
+
 def data_of(path):
     with open(path, "rb") as f:
         return f.read()

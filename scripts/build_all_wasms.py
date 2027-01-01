@@ -51,6 +51,7 @@ ALL_EXAMPLES = [
     "list_of_lists",
     "management_canister",
     "manual_reply",
+    "message_limits",
     "motoko_examples/calc",
     "motoko_examples/counter",
     "motoko_examples/echo",

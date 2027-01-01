@@ -34,6 +34,7 @@ mod ic_api;
 mod type_conversions;
 mod async_handler;
 mod python_init;
+mod message_limits;
 mod method_dispatch;
 mod wasm_data;
 mod stable_structures;
@@ -85,6 +86,7 @@ fn init() {
 
     unsafe {
         METHOD_METADATA = Some(method_meta);
+        method_dispatch::TYPE_INDEX = Some(method_dispatch::index_types(&type_defs));
         TYPE_DEFS = Some(type_defs);
         LIFECYCLE = Some(lifecycle);
     }
@@ -104,6 +106,7 @@ fn post_upgrade() {
 
     unsafe {
         METHOD_METADATA = Some(method_meta);
+        method_dispatch::TYPE_INDEX = Some(method_dispatch::index_types(&type_defs));
         TYPE_DEFS = Some(type_defs);
         LIFECYCLE = Some(lifecycle);
     }
@@ -130,9 +133,9 @@ fn heartbeat() {
 
 #[ic_cdk_macros::inspect_message]
 fn inspect_message() {
-    // Call user-defined @inspect_message function if present.
-    // The Python function should call ic.accept_message() to allow the call.
-    // If no inspect_message hook is defined, accept all messages by default.
+    if let Err(refusal) = check_limits(&ic_cdk::api::call::method_name()) {
+        ic_cdk::trap(&refusal);
+    }
     let has_hook = unsafe {
         LIFECYCLE
             .as_ref()
